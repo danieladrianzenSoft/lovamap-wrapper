@@ -117,6 +117,158 @@ namespace WrapperApi.Services
 					return new JobRunResult(false, false, msg);
 				}
 
+				// For Lovamap JSON inputs, inject missing fields that lovamap-cpp requires.
+				// Required fields: bead_count, voxel_count, voxel_size, domain_size,
+				//                   created, data_type, bead_voxel_count, bead_data
+				if (dbJob.JobType == JobType.Lovamap && inputFilePath.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+				{
+					try
+					{
+						var jsonText = await File.ReadAllTextAsync(inputFilePath);
+						using var doc = System.Text.Json.JsonDocument.Parse(jsonText);
+						var root = doc.RootElement;
+
+						// Handle array-wrapped JSON (single-element array)
+						var obj = root.ValueKind == System.Text.Json.JsonValueKind.Array && root.GetArrayLength() == 1
+							? root[0]
+							: root;
+
+						bool patched = false;
+						System.Text.Json.Nodes.JsonNode? node = null;
+						System.Text.Json.Nodes.JsonNode? target = null;
+
+						void EnsureParsed()
+						{
+							if (node != null) return;
+							node = System.Text.Json.Nodes.JsonNode.Parse(jsonText);
+							target = node is System.Text.Json.Nodes.JsonArray arr ? arr[0]! : node!;
+						}
+
+						// Check if "beads" is used instead of "bead_data" (alias from some segmentation outputs)
+						bool hasBeadData = obj.TryGetProperty("bead_data", out var beadDataEl);
+						bool hasBeadsAlias = !hasBeadData && obj.TryGetProperty("beads", out beadDataEl);
+
+						if (hasBeadsAlias)
+						{
+							EnsureParsed();
+							var targetObj = target!.AsObject();
+							var beadsNode = targetObj["beads"];
+							targetObj.Remove("beads");
+							targetObj["bead_data"] = beadsNode;
+							hasBeadData = true;
+							patched = true;
+							Console.WriteLine($"[PATCH] Renamed beads → bead_data");
+						}
+
+						// Inject voxel_count from domain_size / voxel_size
+						if (!obj.TryGetProperty("voxel_count", out _) &&
+							obj.TryGetProperty("domain_size", out var domSize) &&
+							obj.TryGetProperty("voxel_size", out var voxSize))
+						{
+							EnsureParsed();
+							var ds = new double[3];
+							int i = 0;
+							foreach (var el in domSize.EnumerateArray())
+								ds[i++] = el.GetDouble();
+							var vs = voxSize.GetDouble();
+							var voxelCount = (long)Math.Round(ds[0] / vs)
+								* (long)Math.Round(ds[1] / vs)
+								* (long)Math.Round(ds[2] / vs);
+							target!["voxel_count"] = voxelCount;
+							patched = true;
+							Console.WriteLine($"[PATCH] Injected voxel_count={voxelCount}");
+						}
+
+						// Inject created timestamp
+						if (!obj.TryGetProperty("created", out _))
+						{
+							EnsureParsed();
+							target!["created"] = DateTime.UtcNow.ToString("o");
+							patched = true;
+							Console.WriteLine($"[PATCH] Injected created timestamp");
+						}
+
+						// Inject data_type
+						if (!obj.TryGetProperty("data_type", out _))
+						{
+							EnsureParsed();
+							target!["data_type"] = "labeled_domain";
+							patched = true;
+							Console.WriteLine($"[PATCH] Injected data_type=labeled_domain");
+						}
+
+						// Inject bead_count from bead_data or bead_voxel_count
+						if (!obj.TryGetProperty("bead_count", out _))
+						{
+							int beadCount = 0;
+							if (hasBeadData)
+								beadCount = beadDataEl.EnumerateObject().Count();
+							else if (obj.TryGetProperty("bead_voxel_count", out var bvc))
+								beadCount = bvc.EnumerateObject().Count();
+
+							if (beadCount > 0)
+							{
+								EnsureParsed();
+								target!["bead_count"] = beadCount;
+								patched = true;
+								Console.WriteLine($"[PATCH] Injected bead_count={beadCount}");
+							}
+						}
+
+						// Inject bead_voxel_count from bead_data ranges
+						if (!obj.TryGetProperty("bead_voxel_count", out _) && hasBeadData)
+						{
+							EnsureParsed();
+							var bvc = new System.Text.Json.Nodes.JsonObject();
+							foreach (var bead in beadDataEl.EnumerateObject())
+							{
+								long count = 0;
+								foreach (var range in bead.Value.EnumerateArray())
+								{
+									var start = range[0].GetInt64();
+									var end = range[1].GetInt64();
+									count += end - start + 1;
+								}
+								bvc[bead.Name] = count;
+							}
+							target!["bead_voxel_count"] = bvc;
+							patched = true;
+							Console.WriteLine($"[PATCH] Injected bead_voxel_count for {beadDataEl.EnumerateObject().Count()} beads");
+						}
+
+						if (patched)
+						{
+							await File.WriteAllTextAsync(inputFilePath, node!.ToJsonString(
+								new System.Text.Json.JsonSerializerOptions { WriteIndented = false }));
+							Console.WriteLine($"[PATCH] Patched input file {dbJob.FileName}");
+						}
+					}
+					catch (Exception ex)
+					{
+						Console.WriteLine($"[WARN] Failed to patch input JSON for {dbJob.FileName}: {ex.Message}");
+						// Non-fatal — let lovamap-cpp handle the error if it still fails
+					}
+				}
+
+				// Run preview generation before full segmentation
+				if (dbJob.JobType == JobType.ParticleSegmentation)
+				{
+					Console.WriteLine($"[PREVIEW] Generating preview for segmentation job {dbJob.Id}");
+					var previewResult = await RunPreviewGenerationAsync(dbJob, hostInputDir, hostOutputDir);
+					if (!previewResult.Succeeded)
+					{
+						// Preview failure means bad input — don't retry
+						dbJob.Status = JobStatus.Failed;
+						dbJob.CompletedAt = DateTime.UtcNow;
+						dbJob.ErrorMessage = previewResult.ErrorMessage ?? "[PREVIEW] Preview generation failed";
+						dbJob.StdErr = previewResult.Stderr;
+						dbJob.StdOut = previewResult.Stdout;
+						await db.SaveChangesAsync();
+						return new JobRunResult(false, false, dbJob.ErrorMessage);
+					}
+					Console.WriteLine($"[PREVIEW] Preview generation succeeded for job {dbJob.Id}");
+				}
+
 				// Compute
 				var computeResult = dbJob.JobType switch
 				{
@@ -146,30 +298,56 @@ namespace WrapperApi.Services
 					if (dbJob.Status == JobStatus.Stopped)
 						return new JobRunResult(false, false, "Job was cancelled");
 
-					// Computation error, retry
+					// [INPUT] errors are permanent (no retry); all others are potentially transient
+					var shouldRetry = computeResult.ErrorMessage?.StartsWith("[INPUT]") != true;
 					dbJob.Status = JobStatus.Failed;
 					dbJob.ErrorMessage = computeResult.ErrorMessage ?? "[COMPUTE] Unknown error during computation";
 					dbJob.StdErr = computeResult.Stderr;
 					dbJob.StdOut = computeResult.Stdout;
 					await db.SaveChangesAsync();
-					return new JobRunResult(false, true, dbJob.ErrorMessage);
+					return new JobRunResult(false, shouldRetry, dbJob.ErrorMessage);
 				}
 
 				if (dbJob.JobType == JobType.MeshProcessing)
 				{
 					dbJob.StdErr = computeResult.Stderr;
 					dbJob.StdOut = computeResult.Stdout;
+
+					// Validate that output files were actually produced
+					var meshOutputDir = Path.Combine(_outputDir, baseName);
+					string? glbPath = null;
+					if (Directory.Exists(meshOutputDir))
+					{
+						var glbFiles = Directory.EnumerateFiles(meshOutputDir, "*.glb", SearchOption.AllDirectories);
+
+						// mesh_generation outputs share a directory with unite_meshes outputs;
+						// exclude _pores.glb so we don't pick up the wrong mesh
+						if (dbJob.MeshWorkflow == "mesh_generation")
+							glbFiles = glbFiles.Where(f => !Path.GetFileName(f).EndsWith("_pores.glb"));
+
+						glbPath = glbFiles
+							.OrderByDescending(f => File.GetLastWriteTimeUtc(f))
+							.FirstOrDefault();
+					}
+
+					if (string.IsNullOrEmpty(glbPath))
+					{
+						var msg = $"[OUTPUT] Mesh processing exited successfully but no .glb output found in {meshOutputDir}";
+						Console.WriteLine(msg);
+						dbJob.Status = JobStatus.Failed;
+						dbJob.ErrorMessage = msg;
+						await db.SaveChangesAsync();
+						return new JobRunResult(false, true, msg);
+					}
+
 					dbJob.Status = JobStatus.Completed;
 					dbJob.CompletedAt = DateTime.UtcNow;
-
-					// best-effort result path (entire job output directory)
-					var meshOutputDir = Path.Combine(_outputDir, baseName);
-					dbJob.ResultPath = Directory.Exists(meshOutputDir) ? meshOutputDir : null;
+					dbJob.ResultPath = glbPath;
 					dbJob.JobUploadSucceeded = true;
 					await db.SaveChangesAsync();
 
-					// Mesh processing is a terminal job — sync everything to NFS and clean up local
-					FireAndForgetNfsSync(baseName, dbJob.FileName, dbJob.Id, removeOutput: true);
+					// Sync to NFS but keep local files — GW needs to download them
+					FireAndForgetNfsSync(baseName, dbJob.FileName, dbJob.Id, removeOutput: false);
 
 					return new JobRunResult(true, false, null);
 				}
@@ -178,8 +356,6 @@ namespace WrapperApi.Services
 				{
 					dbJob.StdErr = computeResult.Stderr;
 					dbJob.StdOut = computeResult.Stdout;
-					dbJob.Status = JobStatus.Completed;
-					dbJob.CompletedAt = DateTime.UtcNow;
 
 					// Find output JSON in output/{baseName}/ directory
 					var segOutputDir = Path.Combine(_outputDir, baseName);
@@ -191,6 +367,18 @@ namespace WrapperApi.Services
 							.FirstOrDefault();
 					}
 
+					if (string.IsNullOrEmpty(segResultPath))
+					{
+						var msg = $"[OUTPUT] Particle segmentation exited successfully but no output JSON found in {segOutputDir}";
+						Console.WriteLine(msg);
+						dbJob.Status = JobStatus.Failed;
+						dbJob.ErrorMessage = msg;
+						await db.SaveChangesAsync();
+						return new JobRunResult(false, true, msg);
+					}
+
+					dbJob.Status = JobStatus.Completed;
+					dbJob.CompletedAt = DateTime.UtcNow;
 					dbJob.ResultPath = segResultPath;
 					dbJob.JobUploadSucceeded = true;
 					await db.SaveChangesAsync();
@@ -332,29 +520,29 @@ namespace WrapperApi.Services
 			var heartbeatEndpoint = $"{wrapperApiUrl.TrimEnd('/')}/heartbeat";
 
 			// Build the entrypoint args (always use entrypoint.sh)
-			var entrypointArgs = new List<string>();
-
-			entrypointArgs.AddRange(new[]
+			// Container options (--input, --write-pore-meshes) must come first;
+			// everything after the first unrecognised flag passes through to lovamap.
+			var entrypointArgs = new List<string>
 			{
-				"--input", Quote(fileName),
-				"--dx", Quote(dxValue),
-				"--heartbeat-endpoint", Quote(heartbeatEndpoint),
-				"--heartbeat-interval", Quote(heartbeatInterval.ToString())
-			});
+				"--input", Quote(fileName)
+			};
 
 			if (writePoreMeshes)
 				entrypointArgs.Add("--write-pore-meshes");
 
-			// Forward extra args to lovamap after "--"
-			var extras = (new[] { "--heartbeat-metadata", $"jobId={dbJob.Id}" })
-				.Concat(extraLovamapArgs ?? Enumerable.Empty<string>())
-				.Where(a => !string.IsNullOrWhiteSpace(a))
-				.ToList();
-
-			if (extras.Count > 0)
+			// Lovamap passthrough args (no "--" separator needed)
+			entrypointArgs.AddRange(new[]
 			{
-				entrypointArgs.Add("--");
-				entrypointArgs.AddRange(extras.Select(Quote));
+				"--dx", Quote(dxValue),
+				"--heartbeat-endpoint", Quote(heartbeatEndpoint),
+				"--heartbeat-interval", Quote(heartbeatInterval.ToString()),
+				"--heartbeat-metadata", Quote($"jobId={dbJob.Id}")
+			});
+
+			if (extraLovamapArgs != null)
+			{
+				foreach (var arg in extraLovamapArgs.Where(a => !string.IsNullOrWhiteSpace(a)))
+					entrypointArgs.Add(Quote(arg));
 			}
 
 			var dockerArgs =
@@ -502,10 +690,15 @@ namespace WrapperApi.Services
 				var containerConfigPath = $"/app/output/{baseName}/mesh_generation.json";
 				var hasConfig = File.Exists(localConfigPath);
 
+				// TODO: flip_yz is a temporary workaround. Both mesh_generation and unite_meshes
+				// currently flip Y/Z to convert from Z-up (microscopy/lovamap) to Y-up (glTF).
+				// This introduces a chirality issue. The long-term fix is to remove flip_yz from
+				// BOTH workflows and instead configure lovamap_gw to use Z-up with Y out of the page.
 				if (hasConfig)
 				{
 					entrypointArgs.Add("--config");
 					entrypointArgs.Add(Quote(containerConfigPath));
+					entrypointArgs.AddRange(new[] { "--set", "flip_yz=true" });
 				}
 				else
 				{
@@ -521,13 +714,25 @@ namespace WrapperApi.Services
 						_ => "json"
 					};
 
-					entrypointArgs.AddRange(new[]
+					var setArgs = new List<string>
 					{
 						"--set",
 						$"input_dir={Quote(meshInputDir)}",
 						$"output_dir={Quote(meshOutputDir)}",
-						$"file_type={Quote(fileType)}"
-					});
+						$"file_type={Quote(fileType)}",
+						"flip_yz=true"
+					};
+
+					// When the input file was copied to the output dir (standalone upload),
+					// restrict processing to that specific file so the workflow doesn't
+					// also pick up Lovamap output JSONs (which contain pore data, not particles)
+					var meshGenTypes = new HashSet<string> { "json", "dat", "npz", "txt" };
+					if (meshGenTypes.Contains(inputExtNorm))
+					{
+						setArgs.Add($"filename={Quote(dbJob.FileName)}");
+					}
+
+					entrypointArgs.AddRange(setArgs);
 				}
 			}
 			else
@@ -537,10 +742,13 @@ namespace WrapperApi.Services
 				var containerConfigPath = $"/app/output/{baseName}/unite_meshes.json";
 				var hasConfig = File.Exists(hostConfigPath);
 
+				// TODO: flip_yz is a temporary workaround — see comment in mesh_generation block above.
+				// Remove flip_yz from both workflows once lovamap_gw is configured for Z-up / Y-out.
 				if (hasConfig)
 				{
 					entrypointArgs.Add("--config");
 					entrypointArgs.Add(Quote(containerConfigPath));
+					entrypointArgs.AddRange(new[] { "--set", "flip_yz=true" });
 				}
 				else
 				{
@@ -552,7 +760,8 @@ namespace WrapperApi.Services
 						"--set",
 						$"input_dir={Quote(meshInputDir)}",
 						$"output_dir={Quote(meshOutputDir)}",
-						$"output_name={Quote(outputName)}"
+						$"output_name={Quote(outputName)}",
+						"flip_yz=true"
 					});
 				}
 			}
@@ -734,10 +943,7 @@ namespace WrapperApi.Services
 
 				if (process.ExitCode != 0)
 				{
-					var err = string.IsNullOrWhiteSpace(stderr)
-						? $"Docker run failed with exit code {process.ExitCode}."
-						: stderr;
-
+					var err = ClassifySegmentationError(process.ExitCode, stderr);
 					return (false, stdout, stderr, err);
 				}
 
@@ -752,6 +958,172 @@ namespace WrapperApi.Services
 			{
 				_runningContainers.TryRemove(dbJob.Id, out _);
 			}
+		}
+
+		private async Task<(bool Succeeded, string Stdout, string Stderr, string? ErrorMessage)>
+			RunPreviewGenerationAsync(
+				Job dbJob,
+				string hostInputDir,
+				string hostOutputDir)
+		{
+			var containerName = $"particle-seg-preview-{dbJob.Id}-{Guid.NewGuid()}";
+			var platform = Environment.GetEnvironmentVariable("PLATFORM") ?? "linux/amd64";
+			var dockerNetwork = Environment.GetEnvironmentVariable("DOCKER_NETWORK_NAME") ?? "lovamap_core_network";
+			var runAsUid = Environment.GetEnvironmentVariable("JOB_RUN_AS_UID");
+			var runAsGid = Environment.GetEnvironmentVariable("JOB_RUN_AS_GID");
+
+			var imageName = Environment.GetEnvironmentVariable("PARTICLE_SEGMENTATION_IMAGE");
+			if (string.IsNullOrWhiteSpace(imageName))
+				return (false, string.Empty, string.Empty, "PARTICLE_SEGMENTATION_IMAGE is not set.");
+
+			var fileName = dbJob.FileName;
+
+			var entrypointArgs = new List<string>
+			{
+				"--filename", Quote(fileName),
+				"--preview-only"
+			};
+
+			// Pass stored segmentation params so the container can validate
+			// and include them in preview_info.json
+			if (!string.IsNullOrWhiteSpace(dbJob.SegmentationParams))
+			{
+				try
+				{
+					var paramMap = new Dictionary<string, string>
+					{
+						["th"] = "--th",
+						["radiusUm"] = "--radius-um",
+						["dxyz"] = "--dxyz",
+						["s2vMax"] = "--s2v-max",
+						["dx"] = "--dx",
+						["dy"] = "--dy",
+						["dz"] = "--dz",
+						["fluorescentLabel"] = "--fluorescent-label",
+						["cropBool"] = "--crop-bool",
+						["channelNum"] = "--channel-num"
+					};
+
+					var parsed = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(dbJob.SegmentationParams);
+					if (parsed != null)
+					{
+						foreach (var kvp in parsed)
+						{
+							if (paramMap.TryGetValue(kvp.Key, out var cliFlag) && !string.IsNullOrWhiteSpace(kvp.Value))
+							{
+								entrypointArgs.Add(cliFlag);
+								entrypointArgs.Add(Quote(kvp.Value));
+							}
+						}
+					}
+				}
+				catch (Exception ex)
+				{
+					Console.WriteLine($"[WARN] Failed to parse SegmentationParams for preview job {dbJob.Id}: {ex.Message}");
+				}
+			}
+
+			var dockerArgs =
+				"run --rm " +
+				$"--platform {Quote(platform)} " +
+				$"--name {Quote(containerName)} " +
+				$"--network {Quote(dockerNetwork)} " +
+				$"{(string.IsNullOrWhiteSpace(runAsUid) ? "" : $"--user {Quote(runAsGid is null or "" ? runAsUid : $"{runAsUid}:{runAsGid}")} ")}" +
+				$"-v {Quote(hostInputDir)}:/app/input " +
+				$"-v {Quote(hostOutputDir)}:/app/output " +
+				$"{Quote(imageName)} " +
+				string.Join(" ", entrypointArgs);
+
+			Console.WriteLine($"[PREVIEW] Running preview generation for job {dbJob.Id}");
+			Console.WriteLine($"docker {dockerArgs}");
+
+			var process = new Process
+			{
+				StartInfo = new ProcessStartInfo
+				{
+					FileName = "docker",
+					Arguments = dockerArgs,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true,
+					UseShellExecute = false,
+					CreateNoWindow = true
+				}
+			};
+
+			try
+			{
+				process.Start();
+				_runningContainers[dbJob.Id] = containerName;
+
+				var stdoutTask = process.StandardOutput.ReadToEndAsync();
+				var stderrTask = process.StandardError.ReadToEndAsync();
+
+				await process.WaitForExitAsync();
+
+				var stdout = await stdoutTask;
+				var stderr = await stderrTask;
+
+				Console.WriteLine($"[DEBUG] Preview generation for job {dbJob.Id} exited with code {process.ExitCode}");
+				Console.WriteLine($"[DEBUG] STDOUT: {stdout}");
+				Console.WriteLine($"[DEBUG] STDERR: {stderr}");
+
+				if (process.ExitCode != 0)
+				{
+					var err = ClassifySegmentationError(process.ExitCode, stderr);
+					return (false, stdout, stderr, err);
+				}
+
+				return (true, stdout, stderr, null);
+			}
+			catch (Exception ex)
+			{
+				Console.WriteLine($"[ERROR] Exception when running preview generation for job {dbJob.Id}: {ex}");
+				return (false, string.Empty, string.Empty, ex.Message);
+			}
+			finally
+			{
+				_runningContainers.TryRemove(dbJob.Id, out _);
+			}
+		}
+
+		public async Task<(bool Succeeded, string? ErrorMessage)>
+			RunPreviewGenerationForBackfillAsync(Job dbJob)
+		{
+			var hostInputDir = Environment.GetEnvironmentVariable("HOST_INPUT_DIR") ?? _inputDir;
+			var hostOutputDir = Environment.GetEnvironmentVariable("HOST_OUTPUT_DIR") ?? _outputDir;
+			var result = await RunPreviewGenerationAsync(dbJob, hostInputDir, hostOutputDir);
+			return (result.Succeeded, result.ErrorMessage);
+		}
+
+		/// <summary>
+		/// Classifies particle segmentation errors into [INPUT] (permanent, user-fixable)
+		/// vs [COMPUTE] (potentially transient, retryable) based on exit code and stderr.
+		/// See: Gong-3d-particle-segmentation README.md § Exit Codes
+		/// </summary>
+		private static string ClassifySegmentationError(int exitCode, string stderr)
+		{
+			if (string.IsNullOrWhiteSpace(stderr))
+				return $"[COMPUTE] Particle segmentation failed with exit code {exitCode}.";
+
+			// Exit code 1: missing params, unsupported file type, or image load failure
+			// Exit code 2: CLI argument parsing error
+			// These are all permanent — user must fix input and resubmit
+			if (exitCode is 1 or 2)
+			{
+				// Extract the "Error: ..." line from stderr for a clean user-facing message
+				var errorLine = stderr
+					.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+					.FirstOrDefault(l => l.TrimStart().StartsWith("Error:", StringComparison.OrdinalIgnoreCase));
+
+				if (errorLine != null)
+					return $"[INPUT] {errorLine.Trim()}";
+
+				// Fallback: use the full stderr but still mark as input error
+				return $"[INPUT] {stderr.Trim()}";
+			}
+
+			// Other non-zero exit codes (OOM, segfault, etc.) — potentially transient
+			return $"[COMPUTE] Particle segmentation failed with exit code {exitCode}.";
 		}
 
 		private async Task<JobRunResult> TryUploadAsync(DataContext db, Job dbJob, string? uploadUrl, string? uploadToken, string filePath)

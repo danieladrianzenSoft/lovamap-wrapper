@@ -4,7 +4,7 @@ namespace WrapperApi.Services
     {
         private static readonly string[] AllowedExtensions = new[] { ".json", ".csv", ".dat", ".txt" };
         private static readonly string[] ImageExtensions = new[] { ".tif", ".tiff", ".lif", ".mat" };
-        private const long MaxFileSizeBytes = 100 * 1024 * 1024; // 100 MB — must match FormOptions.MemoryBufferThreshold
+        private const long MaxFileSizeBytes = 500 * 1024 * 1024; // 500 MB — must match FormOptions.MemoryBufferThreshold
 
         public static async Task<string> SaveUploadedFileAsync(IFormFile file, string directory, bool allowImageFiles = false)
         {

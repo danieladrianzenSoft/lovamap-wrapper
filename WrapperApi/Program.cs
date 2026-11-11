@@ -27,7 +27,7 @@ builder.Services.Configure<KestrelServerOptions>(o =>
 builder.Services.Configure<FormOptions>(o =>
 {
     o.MultipartBodyLengthLimit = MaxUploadBytes;
-    o.MemoryBufferThreshold = 100 * 1024 * 1024; // 100 MB — keep uploads in memory to avoid temp file issues
+    o.MemoryBufferThreshold = 500 * 1024 * 1024; // 500 MB — must match MaxUploadBytes and FileService.MaxFileSizeBytes
 });
 
 var connectionString = Environment.GetEnvironmentVariable("LOVAMAP_CORE_DB") 
@@ -168,6 +168,25 @@ app.MapGet("/", () => "LOVAMAP wrapper is running");
 // Health endpoint
 app.MapGet("/health", () => { return Results.Ok("LOVAMAP Core is responsive"); });
 
+// Info endpoint — returns current tool versions extracted from Docker image tags
+app.MapGet("/info", () =>
+{
+    static string? ExtractTag(string envVar)
+    {
+        var image = Environment.GetEnvironmentVariable(envVar);
+        if (string.IsNullOrEmpty(image)) return null;
+        var colonIndex = image.LastIndexOf(':');
+        return colonIndex >= 0 ? image[(colonIndex + 1)..] : null;
+    }
+
+    return Results.Ok(new
+    {
+        lovamap = ExtractTag("LOVAMAP_IMAGE"),
+        segmentationWorkflows = ExtractTag("SEGMENTATION_WORKFLOWS_IMAGE"),
+        particleSegmentation = ExtractTag("PARTICLE_SEGMENTATION_IMAGE")
+    });
+});
+
 // Create a client
 app.MapPost("/clients", async (CreateClientDto dto, DataContext db) =>
 {
@@ -202,9 +221,9 @@ app.MapPost("/clients", async (CreateClientDto dto, DataContext db) =>
 }).AllowUserRoles("Admin");
 
 // Create a client secret
-app.MapPost("/clients/{id}/secrets", async (int id, DataContext db) =>
+app.MapPost("/clients/{clientId}/secrets", async (string clientId, DataContext db) =>
 {
-    var client = await db.Clients.Include(c => c.Secrets).SingleOrDefaultAsync(c => c.Id == id);
+    var client = await db.Clients.Include(c => c.Secrets).SingleOrDefaultAsync(c => c.ClientId == clientId);
     if (client == null) return Results.NotFound();
 
     var plainSecret = ClientSecretHelper.GeneratePlainSecret();
@@ -216,7 +235,7 @@ app.MapPost("/clients/{id}/secrets", async (int id, DataContext db) =>
         SecretSalt = salt,
         IsActive = true,
         CreatedAt = DateTime.UtcNow,
-        ExpiresAt = null // you can set if you want
+        ExpiresAt = null
     };
 
     client.Secrets.Add(secret);
@@ -226,19 +245,69 @@ app.MapPost("/clients/{id}/secrets", async (int id, DataContext db) =>
     return Results.Ok(new { secretId = secret.Id, secret = plainSecret });
 }).AllowClientOrUserRoles("Admin");
 
+// List secrets for a client (no hashes exposed)
+app.MapGet("/clients/{clientId}/secrets", async (string clientId, DataContext db) =>
+{
+    var client = await db.Clients.Include(c => c.Secrets).SingleOrDefaultAsync(c => c.ClientId == clientId);
+    if (client == null) return Results.NotFound();
+
+    var secrets = client.Secrets.Select(s => new
+    {
+        s.Id,
+        s.IsActive,
+        s.CreatedAt,
+        s.ExpiresAt,
+        IsExpired = s.ExpiresAt != null && s.ExpiresAt <= DateTime.UtcNow
+    }).OrderByDescending(s => s.CreatedAt).ToList();
+
+    return Results.Ok(secrets);
+}).AllowClientOrUserRoles("Admin");
+
+// Revoke a client secret
+app.MapDelete("/clients/{clientId}/secrets/{secretId}", async (string clientId, int secretId, DataContext db) =>
+{
+    var client = await db.Clients.Include(c => c.Secrets).SingleOrDefaultAsync(c => c.ClientId == clientId);
+    if (client == null) return Results.NotFound();
+
+    var secret = client.Secrets.SingleOrDefault(s => s.Id == secretId);
+    if (secret == null) return Results.NotFound();
+
+    secret.IsActive = false;
+    await db.SaveChangesAsync();
+
+    return Results.Ok(new { message = "Secret revoked." });
+}).AllowUserRoles("Admin");
+
 // Client login to get JWT
-app.MapPost("/clients/connect", async (ClientConnectRequest request, DataContext db, IJwtGeneratorHelper jwtGen) =>
+app.MapPost("/clients/connect", async (ClientConnectRequest request, DataContext db, IJwtGeneratorHelper jwtGen, ILogger<Program> logger) =>
 {
     var clientId = request.ClientId;
     var clientSecret = request.ClientSecret;
 
+    if (string.IsNullOrEmpty(clientId) || string.IsNullOrEmpty(clientSecret))
+    {
+        logger.LogWarning("Client connect: missing clientId or clientSecret (clientId null={ClientIdNull}, secret null={SecretNull})",
+            string.IsNullOrEmpty(clientId), string.IsNullOrEmpty(clientSecret));
+        return Results.Unauthorized();
+    }
+
     var client = await db.Clients.Include(c => c.Secrets)
                  .SingleOrDefaultAsync(c => c.ClientId == clientId && c.IsActive);
-    if (client == null) return Results.Unauthorized();
+    if (client == null)
+    {
+        logger.LogWarning("Client connect: no active client found for clientId={ClientId}", clientId);
+        return Results.Unauthorized();
+    }
 
     var activeSecrets = client.Secrets.Where(s => s.IsActive && (s.ExpiresAt == null || s.ExpiresAt > DateTime.UtcNow)).ToList();
+    logger.LogInformation("Client connect: clientId={ClientId}, active secrets count={Count}", clientId, activeSecrets.Count);
+
     bool ok = activeSecrets.Any(s => ClientSecretHelper.VerifySecret(clientSecret, s.SecretHash, s.SecretSalt));
-    if (!ok) return Results.Unauthorized();
+    if (!ok)
+    {
+        logger.LogWarning("Client connect: secret verification failed for clientId={ClientId}", clientId);
+        return Results.Unauthorized();
+    }
 
     var token = jwtGen.GenerateJwtTokenForClient(client);
     return Results.Ok(new { access_token = token, token_type = "Bearer", expires_in = 3600 });
@@ -408,6 +477,49 @@ app.MapGet("/jobs/by-jobid/{jobId}", async (string jobId, DataContext db) =>
     await db.Jobs.FirstOrDefaultAsync(j => j.JobId == jobId) is Job job ? Results.Ok(job) : Results.NotFound())
     .AllowClientOrUser();
 
+// Get child jobs for a given parent job
+app.MapGet("/jobs/{jobId}/children", async (string jobId, DataContext db) =>
+{
+    var parentJob = await db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.JobId == jobId);
+    if (parentJob == null)
+        return Results.NotFound($"No job found with JobId '{jobId}'.");
+
+    var prefix = $"{jobId}-";
+    var children = await db.Jobs
+        .AsNoTracking()
+        .Where(j => j.JobId != null && j.JobId.StartsWith(prefix))
+        .OrderBy(j => j.SubmittedAt)
+        .Select(j => new JobDto
+        {
+            Id = j.Id,
+            JobId = j.JobId,
+            FileName = j.FileName,
+            JobType = j.JobType,
+            Status = j.Status,
+            SubmittedAt = j.SubmittedAt,
+            StartedAt = j.StartedAt,
+            CompletedAt = j.CompletedAt,
+            UserId = j.UserId,
+            ClientId = j.ClientId,
+            Priority = j.Priority,
+            StdOut = j.StdOut,
+            StdErr = j.StdErr,
+            JobUploadSucceeded = j.JobUploadSucceeded,
+            HeartbeatPostedAt = j.HeartbeatPostedAt,
+            HeartbeatMessage = j.HeartbeatMessage,
+            DxValue = j.DxValue,
+            RetryCount = j.RetryCount,
+            MaxRetries = j.MaxRetries,
+            GenerateMesh = j.GenerateMesh,
+            GenerateParticleMesh = j.GenerateParticleMesh,
+            SegmentationParams = j.SegmentationParams,
+            SourceJobId = j.SourceJobId
+        })
+        .ToListAsync();
+
+    return Results.Ok(children);
+}).AllowClientOrUser();
+
 // Upload file and start job
 app.MapPost("/jobs", async (
 	HttpRequest request, DataContext db, ClaimsPrincipal user,
@@ -469,12 +581,16 @@ app.MapPost("/jobs", async (
         }
         catch (InvalidOperationException ex)
         {
-            return Results.BadRequest(ex.Message);
+            var errorCode = ex.Message.Contains("File too large") ? "file_too_large"
+                          : ex.Message.Contains("Unsupported file type") ? "unsupported_file_type"
+                          : ex.Message.Contains("size mismatch") ? "upload_failed"
+                          : "validation_error";
+            return Results.BadRequest(new { error = errorCode, message = ex.Message });
         }
     }
     else
     {
-        return Results.BadRequest("Provide either 'file' or 'sourceJobId'.");
+        return Results.BadRequest(new { error = "missing_input", message = "Provide either 'file' or 'sourceJobId'." });
     }
 
     var tokenType = user?.FindFirst("tokenType")?.Value; // "user" or "client"
@@ -820,10 +936,16 @@ app.MapGet("/jobs/{jobId}/raw-results", async (string jobId, DataContext db, ILo
 
     try
     {
-        // Stream the file to avoid loading large JSON payloads into memory.
         var stream = File.OpenRead(path);
-        const string contentType = "application/json";
-        return Results.File(stream, contentType, enableRangeProcessing: false);
+        var ext = Path.GetExtension(path).ToLowerInvariant();
+        var contentType = ext switch
+        {
+            ".glb" => "model/gltf-binary",
+            ".proto" => "application/x-protobuf",
+            _ => "application/json"
+        };
+        var fileName = Path.GetFileName(path);
+        return Results.File(stream, contentType, fileDownloadName: fileName, enableRangeProcessing: false);
     }
     catch (Exception ex)
     {
@@ -831,6 +953,82 @@ app.MapGet("/jobs/{jobId}/raw-results", async (string jobId, DataContext db, ILo
         return Results.StatusCode(500);
     }
 }).AllowAnonymous();
+
+app.MapGet("/jobs/{jobId}/logs", async (string jobId, DataContext db, ILogger<Program> logger) =>
+{
+    if (string.IsNullOrWhiteSpace(jobId))
+        return Results.BadRequest("jobId is required.");
+
+    var job = await db.Jobs
+        .AsNoTracking()
+        .FirstOrDefaultAsync(j => j.JobId == jobId);
+
+    if (job == null)
+        return Results.NotFound($"Job with JobId '{jobId}' not found.");
+
+    var sb = new System.Text.StringBuilder();
+    sb.AppendLine($"=== Job Logs: {jobId} ===");
+    sb.AppendLine($"Type:      {job.JobType}");
+    sb.AppendLine($"Status:    {job.Status}");
+    sb.AppendLine($"Submitted: {job.SubmittedAt:O}");
+    if (job.StartedAt.HasValue) sb.AppendLine($"Started:   {job.StartedAt:O}");
+    if (job.CompletedAt.HasValue) sb.AppendLine($"Completed: {job.CompletedAt:O}");
+    sb.AppendLine();
+
+    if (!string.IsNullOrWhiteSpace(job.ErrorMessage))
+    {
+        sb.AppendLine("=== Error Message ===");
+        sb.AppendLine(job.ErrorMessage);
+        sb.AppendLine();
+    }
+
+    sb.AppendLine("=== STDOUT ===");
+    sb.AppendLine(string.IsNullOrWhiteSpace(job.StdOut) ? "(empty)" : job.StdOut);
+    sb.AppendLine();
+
+    sb.AppendLine("=== STDERR ===");
+    sb.AppendLine(string.IsNullOrWhiteSpace(job.StdErr) ? "(empty)" : job.StdErr);
+
+    var content = System.Text.Encoding.UTF8.GetBytes(sb.ToString());
+    return Results.File(content, "text/plain", fileDownloadName: $"job-{jobId}-logs.txt");
+}).AllowClientOrUser();
+
+app.MapGet("/jobs/{jobId}/input-file", async (string jobId, DataContext db, ILogger<Program> logger) =>
+{
+    if (string.IsNullOrWhiteSpace(jobId))
+        return Results.BadRequest("jobId is required.");
+
+    var job = await db.Jobs
+        .AsNoTracking()
+        .FirstOrDefaultAsync(j => j.JobId == jobId);
+
+    if (job == null)
+        return Results.NotFound($"Job with JobId '{jobId}' not found.");
+
+    if (string.IsNullOrWhiteSpace(job.FileName))
+        return Results.NotFound($"Job '{jobId}' does not have an input file recorded.");
+
+    var path = Path.Combine(inputDir, job.FileName);
+
+    if (!File.Exists(path))
+        return Results.NotFound($"Input file for job '{jobId}' not found on disk.");
+
+    var ext = Path.GetExtension(path).ToLowerInvariant();
+    var contentType = ext switch
+    {
+        ".json" => "application/json",
+        ".csv" => "text/csv",
+        ".tif" or ".tiff" => "image/tiff",
+        ".lif" => "application/octet-stream",
+        ".mat" => "application/octet-stream",
+        ".dat" => "application/octet-stream",
+        ".txt" => "text/plain",
+        _ => "application/octet-stream"
+    };
+
+    var stream = File.OpenRead(path);
+    return Results.File(stream, contentType, fileDownloadName: job.FileName);
+}).AllowClientOrUser();
 
 app.MapGet("/jobs/{jobId}/mesh", async (string jobId, DataContext db, ILogger<Program> logger) =>
 {
@@ -902,7 +1100,10 @@ app.MapGet("/jobs/{jobId}/mesh", async (string jobId, DataContext db, ILogger<Pr
     {
         if (Directory.Exists(jobOutputDir))
         {
+            // Exclude _pores.glb files — those belong to unite_meshes jobs
+            // that share the same output directory
             meshPath = Directory.EnumerateFiles(jobOutputDir, "*.glb", SearchOption.TopDirectoryOnly)
+                .Where(f => !Path.GetFileName(f).EndsWith("_pores.glb"))
                 .OrderByDescending(f => File.GetLastWriteTimeUtc(f))
                 .FirstOrDefault();
         }
@@ -931,6 +1132,217 @@ app.MapGet("/jobs/{jobId}/mesh", async (string jobId, DataContext db, ILogger<Pr
         return Results.StatusCode(500);
     }
 }).AllowAnonymous();
+
+app.MapGet("/jobs/{jobId}/previews", async (string jobId, DataContext db, ILogger<Program> logger) =>
+{
+    if (string.IsNullOrWhiteSpace(jobId))
+        return Results.BadRequest("jobId is required.");
+
+    var job = await db.Jobs
+        .AsNoTracking()
+        .FirstOrDefaultAsync(j => j.JobId == jobId);
+
+    if (job == null)
+        return Results.NotFound($"Job with JobId '{jobId}' not found.");
+
+    if (job.JobType != JobType.ParticleSegmentation)
+        return Results.BadRequest("Previews are only available for particle segmentation jobs.");
+
+    var baseName = Path.GetFileNameWithoutExtension(job.FileName);
+    var previewDir = Path.Combine(outputDir, baseName, "previews");
+
+    // Fallback to NFS if local directory doesn't exist
+    if (!Directory.Exists(previewDir))
+    {
+        var nfsOutputDir = Environment.GetEnvironmentVariable("NFS_OUTPUT_DIR");
+        if (!string.IsNullOrWhiteSpace(nfsOutputDir))
+            previewDir = Path.Combine(nfsOutputDir, baseName, "previews");
+    }
+
+    if (!Directory.Exists(previewDir))
+        return Results.NotFound("No previews found for this job.");
+
+    var files = Directory.EnumerateFiles(previewDir)
+        .Select(f => Path.GetFileName(f))
+        .OrderBy(f => f)
+        .ToList();
+
+    if (files.Count == 0)
+        return Results.NotFound("Preview directory exists but contains no files.");
+
+    return Results.Ok(new { jobId, files });
+}).AllowClientOrUser();
+
+app.MapGet("/jobs/{jobId}/previews/{filename}", async (string jobId, string filename, DataContext db, ILogger<Program> logger) =>
+{
+    if (string.IsNullOrWhiteSpace(jobId))
+        return Results.BadRequest("jobId is required.");
+
+    if (string.IsNullOrWhiteSpace(filename))
+        return Results.BadRequest("filename is required.");
+
+    // Path traversal guard
+    if (filename.Contains("..") || filename.Contains('/') || filename.Contains('\\'))
+        return Results.BadRequest("Invalid filename.");
+
+    var job = await db.Jobs
+        .AsNoTracking()
+        .FirstOrDefaultAsync(j => j.JobId == jobId);
+
+    if (job == null)
+        return Results.NotFound($"Job with JobId '{jobId}' not found.");
+
+    if (job.JobType != JobType.ParticleSegmentation)
+        return Results.BadRequest("Previews are only available for particle segmentation jobs.");
+
+    var baseName = Path.GetFileNameWithoutExtension(job.FileName);
+    var filePath = Path.Combine(outputDir, baseName, "previews", filename);
+
+    // Fallback to NFS if local file doesn't exist
+    if (!File.Exists(filePath))
+    {
+        var nfsOutputDir = Environment.GetEnvironmentVariable("NFS_OUTPUT_DIR");
+        if (!string.IsNullOrWhiteSpace(nfsOutputDir))
+            filePath = Path.Combine(nfsOutputDir, baseName, "previews", filename);
+    }
+
+    if (!File.Exists(filePath))
+        return Results.NotFound($"Preview file '{filename}' not found.");
+
+    var ext = Path.GetExtension(filePath).ToLowerInvariant();
+    var contentType = ext switch
+    {
+        ".png" => "image/png",
+        ".json" => "application/json",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        _ => "application/octet-stream"
+    };
+
+    try
+    {
+        var stream = File.OpenRead(filePath);
+        return Results.File(stream, contentType, fileDownloadName: filename);
+    }
+    catch (Exception ex)
+    {
+        logger.LogError(ex, "Error reading preview file {Filename} for job {JobId}", filename, jobId);
+        return Results.StatusCode(500);
+    }
+}).AllowClientOrUser();
+
+app.MapPost("/admin/jobs/{jobId}/generate-previews", async (string jobId, DataContext db, JobService jobService, ILogger<Program> logger) =>
+{
+    if (string.IsNullOrWhiteSpace(jobId))
+        return Results.BadRequest("jobId is required.");
+
+    var job = await db.Jobs.FirstOrDefaultAsync(j => j.JobId == jobId);
+    if (job == null)
+        return Results.NotFound($"Job with JobId '{jobId}' not found.");
+
+    if (job.JobType != JobType.ParticleSegmentation)
+        return Results.BadRequest("Previews can only be generated for particle segmentation jobs.");
+
+    if (job.Status != JobStatus.Completed)
+        return Results.BadRequest($"Job must be completed (current status: {job.Status}).");
+
+    // Check if previews already exist (idempotent)
+    var baseName = Path.GetFileNameWithoutExtension(job.FileName);
+    var previewDir = Path.Combine(outputDir, baseName, "previews");
+    if (!Directory.Exists(previewDir))
+    {
+        var nfsOutputDir = Environment.GetEnvironmentVariable("NFS_OUTPUT_DIR");
+        if (!string.IsNullOrWhiteSpace(nfsOutputDir))
+            previewDir = Path.Combine(nfsOutputDir, baseName, "previews");
+    }
+
+    if (Directory.Exists(previewDir) && Directory.EnumerateFiles(previewDir).Any())
+        return Results.Ok(new { jobId, status = "skipped", message = "Previews already exist." });
+
+    // Check input file exists (local or NFS)
+    var inputFilePath = Path.Combine(inputDir, job.FileName);
+    if (!File.Exists(inputFilePath))
+    {
+        var nfsInputDir = Environment.GetEnvironmentVariable("NFS_INPUT_DIR");
+        if (!string.IsNullOrWhiteSpace(nfsInputDir))
+            inputFilePath = Path.Combine(nfsInputDir, job.FileName);
+    }
+
+    if (!File.Exists(inputFilePath))
+        return Results.NotFound($"Input file '{job.FileName}' not found on local disk or NFS.");
+
+    var result = await jobService.RunPreviewGenerationForBackfillAsync(job);
+    if (!result.Succeeded)
+        return Results.Problem($"Preview generation failed: {result.ErrorMessage}", statusCode: 500);
+
+    return Results.Ok(new { jobId, status = "generated", message = "Previews generated successfully." });
+}).AllowUserRoles("Admin");
+
+app.MapPost("/admin/jobs/backfill-previews", async (DataContext db, JobService jobService, ILogger<Program> logger) =>
+{
+    var segJobs = await db.Jobs
+        .Where(j => j.JobType == JobType.ParticleSegmentation && j.Status == JobStatus.Completed)
+        .ToListAsync();
+
+    int generated = 0, skipped = 0, failed = 0;
+    var failures = new List<object>();
+
+    foreach (var job in segJobs)
+    {
+        var baseName = Path.GetFileNameWithoutExtension(job.FileName);
+
+        // Check if previews already exist (local or NFS)
+        var previewDir = Path.Combine(outputDir, baseName, "previews");
+        if (!Directory.Exists(previewDir))
+        {
+            var nfsOutputDir = Environment.GetEnvironmentVariable("NFS_OUTPUT_DIR");
+            if (!string.IsNullOrWhiteSpace(nfsOutputDir))
+                previewDir = Path.Combine(nfsOutputDir, baseName, "previews");
+        }
+
+        if (Directory.Exists(previewDir) && Directory.EnumerateFiles(previewDir).Any())
+        {
+            skipped++;
+            continue;
+        }
+
+        // Check input file exists
+        var inputFilePath = Path.Combine(inputDir, job.FileName);
+        if (!File.Exists(inputFilePath))
+        {
+            var nfsInputDir = Environment.GetEnvironmentVariable("NFS_INPUT_DIR");
+            if (!string.IsNullOrWhiteSpace(nfsInputDir))
+                inputFilePath = Path.Combine(nfsInputDir, job.FileName);
+        }
+
+        if (!File.Exists(inputFilePath))
+        {
+            skipped++;
+            continue;
+        }
+
+        try
+        {
+            var result = await jobService.RunPreviewGenerationForBackfillAsync(job);
+            if (result.Succeeded)
+            {
+                generated++;
+            }
+            else
+            {
+                failed++;
+                failures.Add(new { jobId = job.JobId, error = result.ErrorMessage });
+            }
+        }
+        catch (Exception ex)
+        {
+            failed++;
+            failures.Add(new { jobId = job.JobId, error = ex.Message });
+            logger.LogError(ex, "Error generating previews for job {JobId}", job.JobId);
+        }
+    }
+
+    return Results.Ok(new { total = segJobs.Count, generated, skipped, failed, failures });
+}).AllowUserRoles("Admin");
 
 app.MapPost("/heartbeat", async (HttpRequest request, HeartbeatCache cache) =>
 {
