@@ -33,6 +33,7 @@ public class Job
     public bool GenerateParticleMesh { get; set; } = false;
     public bool? ClusterExteriorPores { get; set; } // null: not requested, LOVAMAP uses its own default (on)
     public string? MeshWorkflow { get; set; } // "unite_meshes" (default/null) or "mesh_generation"
+    public string? SegmentationMethod { get; set; } // segmentation jobs only, see SegmentationMethod
     public string? SegmentationParams { get; set; }
     public string? SourceJobId { get; set; }
 
@@ -69,8 +70,13 @@ public enum JobType
     Lovamap = 1,
     MeshProcessing = 2,
     ParticleSegmentation = 3,
-    BiomatchaSegmentation = 4,
+}
 
+public static class SegmentationMethod
+{
+    public const string Gong = "gong"; // default, in a container on this machine
+    public const string Biomatcha = "biomatcha"; // Cellpose, on a GPU
+    public static readonly string[] All = [Gong, Biomatcha];
 }
 
 public enum JobStatus

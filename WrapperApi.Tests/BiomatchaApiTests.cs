@@ -5,6 +5,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using WrapperApi.Biomatcha;
 using WrapperApi.Models;
+using WrapperApi.Services;
 
 namespace WrapperApi.Tests;
 
@@ -36,6 +37,7 @@ public class BiomatchaApiTests(ApiFixture api) : IAsyncLifetime
         };
         var fields = new Dictionary<string, string>
         {
+            ["jobType"] = "ParticleSegmentation", ["segmentationMethod"] = "biomatcha",
             ["jobId"] = $"b-{Guid.NewGuid():N}", ["objectName"] = "microgel", ["diameterUm"] = "37.2",
             ["dx"] = "0.31", ["dz"] = "2.0",
         };
@@ -44,11 +46,12 @@ public class BiomatchaApiTests(ApiFixture api) : IAsyncLifetime
         return form;
     }
 
-    private static async Task<(int Status, string Error)> PostAsync(HttpClient http, HttpContent form, string path = "/jobs/biomatcha")
+    private static async Task<(int Status, string Error)> PostAsync(HttpClient http, HttpContent form)
     {
-        var response = await http.PostAsync(path, form);
-        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
-        return ((int)response.StatusCode, response.IsSuccessStatusCode ? "" : body.GetProperty("error").GetString()!);
+        var response = await http.PostAsync("/jobs", form);
+        if (response.IsSuccessStatusCode) return ((int)response.StatusCode, "");
+        var text = await response.Content.ReadAsStringAsync();
+        return ((int)response.StatusCode, text.StartsWith('{') ? JsonDocument.Parse(text).RootElement.GetProperty("error").GetString()! : text);
     }
 
     private static readonly (int, string) Accepted = (201, "");
@@ -71,16 +74,20 @@ public class BiomatchaApiTests(ApiFixture api) : IAsyncLifetime
     {
         var (http, _) = await api.UserAsync(on: _server);
         Assert.Equal((400, "invalid_parameters"), await PostAsync(http, Form(extra: ("dy", "0.5"))));
-        Assert.Equal((400, "invalid_parameters"), await PostAsync(http, Form(extra: ("jobId", " "))));
+        Assert.Equal((400, "\"jobId is required\""), await PostAsync(http, Form(extra: ("jobId", " "))));
+        Assert.Equal((400, "invalid_parameters"), await PostAsync(http, Form(extra: ("radiusUm", "18.6")))); // would be half the size
+        Assert.Equal((400, "invalid_parameters"), await PostAsync(http, Form(extra: ("segmentationMethod", "other"))));
+        Assert.Equal((400, "invalid_parameters"), await PostAsync(http, Form(extra: ("jobType", "Lovamap"))));
+        var twice = Form();
+        twice.Add(new StringContent("74.4"), "diameterUm");
+        Assert.Equal((400, "invalid_parameters"), await PostAsync(http, twice));
         Assert.Equal((400, "invalid_parameters"), await PostAsync(http, Form(new ByteArrayContent(new byte[99]))));
         Assert.Equal((400, "compute_not_allowed"), await PostAsync(http, Form(extra: ("compute", "local"))));
-        Assert.Equal((400, "invalid_parameters"), await PostAsync(http, new StringContent("{}")));
 
         var existing = await api.AddJobAsync();
-        Assert.Equal((409, "job_exists"), await PostAsync(http, Form(extra: ("jobId", existing.JobId!))));
+        Assert.Equal(409, (await PostAsync(http, Form(extra: ("jobId", existing.JobId!)))).Status);
 
-        var noFile = new MultipartFormDataContent { { new StringContent("x"), "jobId" } };
-        Assert.Equal((400, "invalid_parameters"), await PostAsync(http, noFile));
+        Assert.Equal((400, "missing_input"), await PostAsync(http, Form(new ByteArrayContent([]))));
 
         var cut = new ByteArrayContent("--b\r\nContent-Disposition: form-data; name=\"jobId\"\r\n\r\nx"u8.ToArray());
         cut.Headers.TryAddWithoutValidation("Content-Type", "multipart/form-data; boundary=b");
@@ -88,16 +95,8 @@ public class BiomatchaApiTests(ApiFixture api) : IAsyncLifetime
     }
 
     [Fact]
-    public async Task The_general_endpoint_refuses_biomatcha_jobs()
-    {
-        var (http, _) = await api.UserAsync(on: _server);
-        foreach (var type in new[] { "BiomatchaSegmentation", "4" })
-            Assert.Equal((400, "wrong_endpoint"), await PostAsync(http, Form(extra: ("jobType", type)), "/jobs"));
-    }
-
-    [Fact]
     public async Task Login_is_required() => Assert.Equal(HttpStatusCode.Unauthorized,
-        (await new HttpClient { BaseAddress = _server.Url }.PostAsync("/jobs/biomatcha", Form())).StatusCode);
+        (await new HttpClient { BaseAddress = _server.Url }.PostAsync("/jobs", Form())).StatusCode);
 
     [Fact]
     public async Task Only_trusted_clients_may_send_endUserId()
@@ -214,13 +213,18 @@ public class BiomatchaApiTests(ApiFixture api) : IAsyncLifetime
     {
         var (http, _) = await api.UserAsync(on: _server);
         http.DefaultRequestHeaders.ExpectContinue = true;
-        var form = new MultipartFormDataContent
+        var before = Directory.GetFiles(api.InputDir).Length;
+        foreach (var (type, name) in new[] { ("ParticleSegmentation", "big.tif"), ("Lovamap", "big.json") })
         {
-            { new StringContent($"p-{Guid.NewGuid():N}"), "jobId" },
-            { new StringContent("ParticleSegmentation"), "jobType" },
-            { new BigFile(510L << 20), "file", "big.tif" },
-        };
-        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await http.PostAsync("/jobs", form)).StatusCode);
+            var form = new MultipartFormDataContent
+            {
+                { new StringContent($"p-{Guid.NewGuid():N}"), "jobId" },
+                { new StringContent(type), "jobType" },
+                { new BigFile(510L << 20), "file", name },
+            };
+            Assert.Equal((413, "file_too_large"), await PostAsync(http, form));
+        }
+        Assert.Equal(before, Directory.GetFiles(api.InputDir).Length);
     }
 
     [Fact]

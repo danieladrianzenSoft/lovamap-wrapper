@@ -500,6 +500,9 @@ namespace WrapperApi.Migrations
                     b.Property<int>("RetryCount")
                         .HasColumnType("integer");
 
+                    b.Property<string>("SegmentationMethod")
+                        .HasColumnType("text");
+
                     b.Property<string>("SegmentationParams")
                         .HasColumnType("text");
 

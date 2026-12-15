@@ -13,12 +13,13 @@ public class InvalidBiomatchaInput(string message) : Exception(message);
 public class BiomatchaParams
 {
     private static readonly string[] ObjectNames = ["nucleus", "cell", "microgel"];
-    private static readonly HashSet<string> Known =
-    [
-        "jobId", "jobType", "compute", "endUserId",
+    private static readonly HashSet<string> Known = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "jobId", "jobType", "segmentationMethod", "compute", "endUserId",
+        "uploadUrl", "uploadToken", // sent by the gateway with every job, not used for segmentation
         "objectName", "diameterUm", "dx", "dy", "dz",
         "fluorescentLabel", "minimumVolumePercent", "exportLovamapJson",
-    ];
+    };
 
     /// <summary>Allows for rounding when dx and dy come from image metadata.</summary>
     private const double PixelSizeTolerance = 1e-4;

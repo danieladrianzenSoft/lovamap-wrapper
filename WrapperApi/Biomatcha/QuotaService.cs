@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using WrapperApi.Data;
 using WrapperApi.Models;
+using WrapperApi.Services;
 
 namespace WrapperApi.Biomatcha;
 

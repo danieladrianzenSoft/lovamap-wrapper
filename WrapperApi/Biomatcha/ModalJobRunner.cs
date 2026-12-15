@@ -325,6 +325,7 @@ public class ModalJobRunner(
         }
         var directory = folders.Output(job);
         Directory.CreateDirectory(directory);
+        JobService.AllowContainersToWrite(directory); // the mesh job saves its result here
         foreach (var file in files)
         {
             var path = Path.Combine(directory, file.Name);
@@ -340,7 +341,7 @@ public class ModalJobRunner(
 
         string? Named(string ending) => files.SingleOrDefault(f => f.Name.EndsWith(ending, StringComparison.Ordinal))?.Name;
         // Without objects there is no LOVAMAP file, and the labels are the result
-        var main = Named("_lovamap.json") ?? Named("_labels.tif");
+        var main = Named(BiomatchaSubmission.LovamapFileEnding) ?? Named("_labels.tif");
         if (main == null || Named("_labels.tif") == null)
         {
             await FailAsync(run, "[OUTPUT] The result has no labels file.");
@@ -351,6 +352,8 @@ public class ModalJobRunner(
         job.JobUploadSucceeded = true; // results are fetched by the caller, as for ParticleSegmentation
         job.ErrorMessage = null;
         await EndAsync(run, JobStatus.Completed);
+        if (main.EndsWith(BiomatchaSubmission.LovamapFileEnding, StringComparison.Ordinal))
+            await jobService.EnqueueMeshGenerationAfterSegmentationAsync(run.Db, job);
         jobService.FireAndForgetNfsSync(Path.GetFileNameWithoutExtension(job.FileName), job.FileName, job.Id, removeOutput: false);
     }
 

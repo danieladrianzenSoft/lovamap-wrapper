@@ -56,11 +56,12 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
         var form = new MultipartFormDataContent { { new ByteArrayContent(TestTiff.Create()), "file", "my image.tif" } };
         var fields = new Dictionary<string, string>
         {
+            ["jobType"] = "ParticleSegmentation", ["segmentationMethod"] = "biomatcha",
             ["jobId"] = $"b-{Guid.NewGuid():N}", ["objectName"] = "microgel", ["diameterUm"] = "37.2", ["dx"] = "0.31", ["dz"] = "2.0",
         };
         foreach (var (key, value) in extra) fields[key] = value;
         foreach (var (key, value) in fields) form.Add(new StringContent(value), key);
-        return await http.PostAsync("/jobs/biomatcha", form);
+        return await http.PostAsync("/jobs", form);
     }
 
     private async Task<Job> SubmitAsync(HttpClient http, params (string, string)[] extra)
@@ -69,7 +70,9 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
         if (response.StatusCode != HttpStatusCode.Created)
             Assert.Fail($"{response.StatusCode}\n{string.Join('\n', _servers.Where(s => !_stopped.Contains(s)).Select(s => s.Log))}");
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
-        Assert.Equal((JsonValueKind.Null, JsonValueKind.Null), (body.GetProperty("user").ValueKind, body.GetProperty("client").ValueKind));
+        Assert.False(body.TryGetProperty("user", out _));
+        Assert.Equal((3, "biomatcha", 600), (body.GetProperty("jobType").GetInt32(), body.GetProperty("segmentationMethod").GetString(),
+            body.GetProperty("gpuSeconds").GetProperty("estimated").GetInt32()));
         return (await api.FindJobAsync(body.GetProperty("id").GetInt32()))!;
     }
 
@@ -109,7 +112,8 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
     {
         var job = await api.AddJobAsync(j =>
         {
-            j.JobType = JobType.BiomatchaSegmentation;
+            j.JobType = JobType.ParticleSegmentation;
+            j.SegmentationMethod = SegmentationMethod.Biomatcha;
             j.UserId = user.Id;
             j.FileName = $"{Guid.NewGuid()}.tif";
             j.ModalJobId = $"lovamap-{Guid.NewGuid():N}";
@@ -145,7 +149,8 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
         await UntilAsync(job, JobStatus.Completed);
 
         var body = await http.GetFromJsonAsync<JsonElement>($"/jobs/by-jobid/{job.JobId}");
-        var listed = (await http.GetFromJsonAsync<JsonElement>("/jobs")).GetProperty("items")[0];
+        var listed = (await http.GetFromJsonAsync<JsonElement>("/jobs")).GetProperty("items").EnumerateArray()
+            .Single(j => j.GetProperty("jobId").GetString() == job.JobId);
         foreach (var json in new[] { body, listed })
         {
             Assert.Equal(42, json.GetProperty("objectCount").GetInt32());
@@ -154,6 +159,7 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
             Assert.Equal(0.31, json.GetProperty("coverage").GetDouble());
             Assert.Equal(JsonValueKind.Null, json.GetProperty("purity").ValueKind);
             Assert.Equal("modal", json.GetProperty("computeResolved").GetString());
+            Assert.Equal((3, "biomatcha"), (json.GetProperty("jobType").GetInt32(), json.GetProperty("segmentationMethod").GetString()));
             Assert.Contains("Tesla T4", json.GetProperty("computeDetails").GetString());
             var seconds = json.GetProperty("gpuSeconds");
             Assert.Equal((600, 321.5, 321.5), (seconds.GetProperty("estimated").GetDouble(),
@@ -199,6 +205,7 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
         var response = await FromSourceAsync(http, job);
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Contains("no_lovamap_input", await response.Content.ReadAsStringAsync());
+        Assert.Contains("no_lovamap_input", await (await http.PostAsync($"/jobs/{job.JobId}/mesh-generation", null)).Content.ReadAsStringAsync());
         var raw = await http.GetAsync($"/jobs/{job.JobId}/raw-results");
         Assert.Equal("image/tiff", raw.Content.Headers.ContentType!.MediaType);
         await using var db = api.NewDb();
@@ -609,6 +616,29 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_mesh_is_made_from_the_LOVAMAP_file_and_not_from_the_settings()
+    {
+        var server = await StartAsync(("SEGMENTATION_WORKFLOWS_IMAGE", "test/meshing:1"));
+        var (http, _) = await api.UserAsync(on: server);
+        var job = await SubmitAsync(http);
+        (await OnModalAsync(job)).Succeed();
+        var done = await UntilAsync(job, JobStatus.Completed);
+
+        await UntilAsync(async () =>
+        {
+            await using var db = api.NewDb();
+            return await db.Jobs.AnyAsync(j => j.JobId == $"{job.JobId}-mesh-gen" && j.MeshWorkflow == "mesh_generation");
+        }, "a mesh job");
+        var expected = $"filename={Path.GetFileName(done.ResultPath)} batch_process=false";
+        await UntilAsync(() =>
+        {
+            lock (server.Log) return Task.FromResult(server.Log.ToString().Contains(expected));
+        }, "the mesh container to start with " + expected);
+        // The container may run as another user
+        Assert.True(File.GetUnixFileMode(Path.GetDirectoryName(done.ResultPath)!).HasFlag(UnixFileMode.OtherWrite));
+    }
+
+    [Fact]
     public async Task LOVAMAP_gets_sizes_instead_of_the_bounds_that_BioMATCHA_writes()
     {
         var (http, user) = await api.UserAsync(on: await StartAsync());
@@ -616,7 +646,7 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
         const string text = """[{"voxel_size":0.5,"domain_size":[0,10.5,0,20,0,30],"bead_data":{"1":[[5,9]]}}]""";
         await File.WriteAllTextAsync(result, text);
         var source = await api.AddJobAsync(j =>
-            { j.JobType = JobType.BiomatchaSegmentation; j.UserId = user.Id; j.Status = JobStatus.Completed; j.ResultPath = result; });
+            { j.JobType = JobType.ParticleSegmentation; j.SegmentationMethod = SegmentationMethod.Biomatcha; j.UserId = user.Id; j.Status = JobStatus.Completed; j.ResultPath = result; });
 
         var created = await (await FromSourceAsync(http, source)).Content.ReadFromJsonAsync<JsonElement>();
 

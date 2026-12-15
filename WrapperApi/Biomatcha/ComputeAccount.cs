@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using WrapperApi.Data;
 using WrapperApi.Models;
+using WrapperApi.Services;
 
 namespace WrapperApi.Biomatcha;
 

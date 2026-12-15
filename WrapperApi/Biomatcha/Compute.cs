@@ -1,4 +1,5 @@
 using System.Globalization;
+using WrapperApi.Services;
 
 namespace WrapperApi.Biomatcha;
 
@@ -80,12 +81,6 @@ public interface ILocalGpuProbe
 public class NoLocalGpuProbe : ILocalGpuProbe
 {
     public LocalGpuStatus Check() => new(false, "Running on a local GPU is not supported yet.");
-}
-
-/// <summary>A refused request: HTTP status, error code and a message for the user.</summary>
-public record ApiError(int Status, string Code, string Message)
-{
-    public IResult ToResult() => Results.Json(new { error = Code, message = Message }, statusCode: Status);
 }
 
 /// <summary>Decides where a job runs, once, when it is submitted (design doc, section 4.3).</summary>

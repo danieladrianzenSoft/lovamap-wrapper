@@ -47,8 +47,7 @@ The background service checks for `Stopped` status at dequeue time, so even if a
 |------|------|-------------|
 | Lovamap | `1` | Core LOVAMAP computation |
 | MeshProcessing | `2` | Mesh unite or mesh generation |
-| ParticleSegmentation | `3` | Particle segmentation workflow |
-| BiomatchaSegmentation | `4` | BioMATCHA 3D segmentation on a cloud GPU (Modal), see [BioMATCHA Jobs](#biomatcha-jobs) |
+| ParticleSegmentation | `3` | Segmentation of an image. `segmentationMethod` is `gong` (default, in a local container) or `biomatcha` (Cellpose on a cloud GPU), see [Segmentation Jobs](#segmentation-jobs). |
 
 **Child job naming convention**: When a parent job spawns child jobs (e.g., mesh processing), the child `JobId` is formed as `{parentJobId}-{suffix}`:
 
@@ -93,7 +92,7 @@ This convention is used by the cascade cancel feature to find and stop child job
 | `GET` | `/jobs/{id}` | Anonymous | Get job by integer ID |
 | `GET` | `/jobs/by-jobid/{jobId}` | Anonymous | Get job by string JobId |
 | `GET` | `/jobs/{jobId}/children` | Client or User | Get child jobs for a parent |
-| `POST` | `/jobs` | Client or User | Submit a new job (multipart form with file upload) |
+| `POST` | `/jobs` | Client or User | Submit a new job of any type (multipart form with file upload) |
 | `POST` | `/jobs/{jobId}/mesh-processing` | Client or User | Trigger mesh processing for a completed job |
 | `POST` | `/jobs/{jobId}/mesh-generation` | Client or User | Trigger mesh generation for a completed job |
 | `POST` | `/jobs/{jobId}/cancel` | Client or User | **Cancel a job with cascade** (see below) |
@@ -212,15 +211,34 @@ analysis:
 
 Boolean fields accept: `true`/`false`, `1`/`0`, `yes`/`no`, `y`/`n` (case-insensitive).
 
-## BioMATCHA Jobs
+## Segmentation Jobs
 
-`POST /jobs/biomatcha` takes a multipart form. Images can be up to 1 GB and are written to disk as they
-arrive. The job then runs on a cloud GPU (Modal).
+Send `jobType=ParticleSegmentation` to `POST /jobs`, and choose the method:
+
+| | `segmentationMethod=gong` (default) | `segmentationMethod=biomatcha` |
+|---|---|---|
+| Runs | In a container on this machine | On a cloud GPU (Modal), counted against a quota |
+| Segments | Particles | Particles (`microgel`), cells and nuclei |
+| Files | `.tif`, `.tiff`, `.lif`, `.mat`, up to 500 MB | `.tif`, `.tiff`, up to 1 GB. One channel, square pixels. |
+| Object size | `diameterUm`, or `radiusUm` | `diameterUm` |
+| Unknown fields | Ignored | Refused |
+
+**Use `diameterUm` for both.** Gong's code takes a radius, so half the diameter is passed on. `radiusUm` keeps working
+for Gong. If both are sent and do not match, the job is refused. Gong's other fields are in the
+[API reference](../documentation/api-reference.md).
+
+Both methods make a particle mesh when they finish (`{jobId}-mesh-gen`), and their result can be the `sourceJobId` of a
+LOVAMAP job. BioMATCHA jobs have no preview images yet.
+
+Files are written to disk as they arrive.
+
+## BioMATCHA Jobs
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
 | `file` | yes | | Single-channel 3D stack, `.tif` or `.tiff` |
 | `jobId` | yes | | External job identifier |
+| `jobType`, `segmentationMethod` | yes | | `ParticleSegmentation` and `biomatcha` |
 | `objectName` | yes | | `nucleus`, `cell` or `microgel` |
 | `diameterUm` | yes | | Typical object diameter in µm |
 | `dx`, `dz` | yes | | Pixel size and Z step in µm |
@@ -252,7 +270,7 @@ Extra fields of a finished job:
 
 The main result (`resultPath`, `/raw-results`) is the LOVAMAP input file, so a LOVAMAP job can use the job as its
 `sourceJobId`. If no objects were found, the job is `Completed` with `objectCount` 0 and a warning, and the result
-is the labels image. Using such a job as a source gives 400 `no_lovamap_input`.
+is the labels image. No mesh is made, and using such a job as a source gives 400 `no_lovamap_input`.
 
 | Method | Endpoint | Auth | Description |
 |--------|----------|------|-------------|

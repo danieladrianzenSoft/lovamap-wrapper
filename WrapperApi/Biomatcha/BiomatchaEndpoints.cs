@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using WrapperApi.Data;
 using WrapperApi.Models;
+using WrapperApi.Services;
 
 namespace WrapperApi.Biomatcha;
 
@@ -15,6 +16,7 @@ public static class BiomatchaEndpoints
         builder.Services.AddSingleton<ILocalGpuProbe, NoLocalGpuProbe>();
         builder.Services.AddSingleton<ComputeResolver>();
         builder.Services.AddScoped<QuotaService>();
+        builder.Services.AddScoped<BiomatchaSubmission>();
         builder.Services.AddSingleton(new BiomatchaFolders(inputDir, outputDir));
         builder.Services.AddSingleton<ModalJobRunner>();
         builder.Services.AddHostedService(services => services.GetRequiredService<ModalJobRunner>());
@@ -40,13 +42,6 @@ public static class BiomatchaEndpoints
 
     public static void MapBiomatcha(this WebApplication app)
     {
-        // Its own route rather than POST /jobs, because the upload limit is higher and nginx can
-        // only set limits per route.
-        app.MapPost("/jobs/biomatcha", (HttpRequest request, DataContext db, ClaimsPrincipal caller,
-            BiomatchaOptions options, ComputeResolver resolver, QuotaService quota, ModalJobRunner runner,
-            BiomatchaFolders folders) =>
-            SubmitAsync(request, db, caller, options, resolver, quota, runner, folders)).AllowClientOrUser();
-
         MapOutputs(app);
         MapUsage(app);
 
@@ -60,75 +55,6 @@ public static class BiomatchaEndpoints
             await db.SaveChangesAsync();
             return Results.Ok(new { client.ClientId, client.CanActForUsers });
         }).AllowUserRoles("Admin");
-    }
-
-    private static async Task<IResult> SubmitAsync(HttpRequest request, DataContext db, ClaimsPrincipal caller,
-        BiomatchaOptions options, ComputeResolver resolver, QuotaService quota, ModalJobRunner runner, BiomatchaFolders folders)
-    {
-        var (upload, uploadError) = await StreamedUpload.ReadAsync(request, folders.InputDir);
-        if (upload == null) return uploadError!.ToResult();
-        using var _ = upload;
-
-        var jobId = upload.Fields.GetValueOrDefault("jobId")?.Trim();
-        if (string.IsNullOrEmpty(jobId)) return Invalid("jobId is required.");
-
-        var (account, accountError) = await ComputeAccount.FindAsync(
-            db, caller, upload.Fields.GetValueOrDefault("endUserId"));
-        if (account == null) return accountError!.ToResult();
-
-        BiomatchaParams parameters;
-        TiffStack image;
-        try
-        {
-            parameters = BiomatchaParams.Parse(upload.Fields, options.ExportLovamapJsonDefault);
-            if (upload.FilePath == null)
-                return new ApiError(400, "missing_input", "Send the image in the field 'file'.").ToResult();
-            image = TiffStack.Read(upload.FilePath);
-        }
-        catch (InvalidBiomatchaInput ex)
-        {
-            return Invalid(ex.Message);
-        }
-
-        var (requested, resolved, computeError) = resolver.Resolve(upload.Fields.GetValueOrDefault("compute"));
-        if (computeError != null) return computeError.ToResult();
-        if (resolved != "modal") throw new NotSupportedException("Local GPU jobs are added in Phase 4.");
-
-        var job = new Job
-        {
-            JobId = jobId,
-            JobType = JobType.BiomatchaSegmentation,
-            FileName = Path.GetFileName(upload.FilePath),
-            InitiatorType = account.UserId != null ? InitiatorType.User : InitiatorType.Client,
-            UserId = account.UserId,
-            ClientId = account.ClientId,
-            EndUserId = account.EndUserId,
-            GenerateMesh = false,
-            MaxRetries = 0, // every run is billed
-            SegmentationParams = parameters.ToJson().ToJsonString(),
-            ComputeRequested = requested,
-            ComputeResolved = resolved,
-            InputSha256 = upload.Sha256,
-            ModalJobId = $"lovamap-{Guid.NewGuid():N}",
-        };
-        var usage = new ComputeUsage
-        {
-            AccountKey = account.Key,
-            UserId = account.UserId,
-            ClientId = account.ClientId,
-            EndUserId = account.EndUserId,
-            JobId = jobId,
-            ModalJobId = job.ModalJobId,
-            GpuType = QuotaService.GpuType,
-            EstimatedSeconds = QuotaService.EstimateSeconds(image.Voxels),
-        };
-        if (await quota.ReserveAsync(job, usage) is { } refused) return refused;
-
-        upload.Keep();
-        runner.Wake();
-        // Loaded again, because the saved one is linked to its user, with all account data
-        var saved = await db.Jobs.AsNoTracking().SingleAsync(j => j.Id == job.Id);
-        return Results.Created($"/jobs/by-jobid/{Uri.EscapeDataString(jobId)}", await saved.WithGpuSecondsAsync(db));
     }
 
     /// <summary>

@@ -26,6 +26,7 @@ public class JobDto
     public bool GenerateMesh { get; set; } = true;
     public bool GenerateParticleMesh { get; set; } = false;
     public bool? ClusterExteriorPores { get; set; } // null: not requested, LOVAMAP uses its own default (on)
+    public string? SegmentationMethod { get; set; } // "gong" or "biomatcha"
     public string? SegmentationParams { get; set; }
     public string? SourceJobId { get; set; }
 
@@ -42,4 +43,29 @@ public class JobDto
     public GpuSeconds? GpuSeconds { get; set; }
 
     // add only the fields you want to expose
+
+    /// <summary>A job that was just submitted.</summary>
+    public static JobDto From(Job job) => new()
+    {
+        Id = job.Id,
+        JobId = job.JobId,
+        FileName = job.FileName,
+        JobType = job.JobType,
+        Status = job.Status,
+        SubmittedAt = job.SubmittedAt,
+        UserId = job.UserId,
+        ClientId = job.ClientId,
+        DxValue = job.DxValue,
+        MaxRetries = job.MaxRetries,
+        GenerateMesh = job.GenerateMesh,
+        GenerateParticleMesh = job.GenerateParticleMesh,
+        ClusterExteriorPores = job.ClusterExteriorPores,
+        SegmentationMethod = job.SegmentationMethod,
+        SegmentationParams = job.SegmentationParams,
+        SourceJobId = job.SourceJobId,
+        EndUserId = job.EndUserId,
+        ComputeRequested = job.ComputeRequested,
+        ComputeResolved = job.ComputeResolved,
+        GpuSeconds = job.GpuSeconds
+    };
 }

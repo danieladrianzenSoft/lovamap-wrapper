@@ -1,4 +1,3 @@
-using System.Text.Json;
 using WrapperApi.Models;
 
 namespace WrapperApi.Services
@@ -121,24 +120,6 @@ namespace WrapperApi.Services
             return lowered is "y" or "yes" ? true
                  : lowered is "n" or "no" ? false
                  : null;
-        }
-
-        public static string? ParseSegmentationParams(IFormCollection form)
-        {
-            var fields = new[] { "th", "radiusUm", "dxyz", "s2vMax", "dx", "dy", "dz", "fluorescentLabel", "cropBool", "channelNum", "resolution" };
-            var dict = new Dictionary<string, string>();
-
-            foreach (var field in fields)
-            {
-                if (form.TryGetValue(field, out var val))
-                {
-                    var v = val.ToString().Trim();
-                    if (!string.IsNullOrEmpty(v))
-                        dict[field] = v;
-                }
-            }
-
-            return dict.Count > 0 ? JsonSerializer.Serialize(dict) : null;
         }
     }
 }

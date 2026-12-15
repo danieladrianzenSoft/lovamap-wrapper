@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using WrapperApi.Biomatcha;
 using WrapperApi.Data;
 using WrapperApi.Dtos;
 using WrapperApi.Models;
@@ -477,6 +478,13 @@ namespace WrapperApi.Services
 			}
 		}
 
+		/// <summary>Job containers may run as another user than this API.</summary>
+		internal static void AllowContainersToWrite(string directory) =>
+			File.SetUnixFileMode(directory,
+				UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+				UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+				UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+
 		/// <summary>[x0, x1, y0, y1, z0, z1] as sizes. Null if the value is not in that form.</summary>
 		internal static double[]? SizeFromBounds(System.Text.Json.JsonElement domainSize)
 		{
@@ -817,11 +825,7 @@ namespace WrapperApi.Services
 				if (!Directory.Exists(localJobOutputDir))
 				{
 					Directory.CreateDirectory(localJobOutputDir);
-					// Make writable by the job container's appuser
-					File.SetUnixFileMode(localJobOutputDir,
-						UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-						UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
-						UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+					AllowContainersToWrite(localJobOutputDir);
 				}
 
 				// If the input file is in the input dir (standalone upload), copy it
@@ -880,6 +884,13 @@ namespace WrapperApi.Services
 					if (meshGenTypes.Contains(inputExtNorm))
 					{
 						setArgs.Add($"filename={Quote(dbJob.FileName)}");
+					}
+					else if (Directory.GetFiles(localJobOutputDir, $"*{BiomatchaSubmission.LovamapFileEnding}") is [var lovamapFile])
+					{
+						// BioMATCHA also writes a settings .json, which the workflow cannot read.
+						// filename only works without batch_process.
+						setArgs.Add($"filename={Quote(Path.GetFileName(lovamapFile))}");
+						setArgs.Add("batch_process=false");
 					}
 
 					entrypointArgs.AddRange(setArgs);
@@ -1436,7 +1447,7 @@ namespace WrapperApi.Services
 			Console.WriteLine($"[QUEUE] Enqueued mesh processing job {meshJob.Id} for lovamap job {dbJob.Id}.");
 		}
 
-		private async Task EnqueueMeshGenerationAfterSegmentationAsync(DataContext db, Job dbJob)
+		internal async Task EnqueueMeshGenerationAfterSegmentationAsync(DataContext db, Job dbJob)
 		{
 			if (dbJob.JobType != JobType.ParticleSegmentation || dbJob.Status != JobStatus.Completed)
 				return;

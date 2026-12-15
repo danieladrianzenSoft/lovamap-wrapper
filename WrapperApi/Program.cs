@@ -17,9 +17,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 var config = builder.Configuration;
 
-// Allow large job uploads (e.g. non-spherical scaffold JSON inputs ~50 MB).
-// Defaults are 30 MB (Kestrel) and 128 MB (multipart form), so the JSON
-// uploads to /jobs would otherwise be rejected before reaching the handler.
+// POST /jobs has its own limit, see StreamedUpload
 const long MaxUploadBytes = 524_288_000; // 500 MB
 builder.Services.Configure<KestrelServerOptions>(o =>
 {
@@ -28,7 +26,6 @@ builder.Services.Configure<KestrelServerOptions>(o =>
 builder.Services.Configure<FormOptions>(o =>
 {
     o.MultipartBodyLengthLimit = MaxUploadBytes;
-    o.MemoryBufferThreshold = 500 * 1024 * 1024; // 500 MB — must match MaxUploadBytes and FileService.MaxFileSizeBytes
 });
 
 var connectionString = Environment.GetEnvironmentVariable("LOVAMAP_CORE_DB") 
@@ -137,6 +134,7 @@ builder.Services.AddSingleton<IBackgroundJobQueue, BackgroundJobQueue>();
 builder.Services.AddScoped<IJwtGeneratorHelper, JwtGeneratorHelper>();
 builder.Services.AddSingleton<HeartbeatCache>();
 builder.Services.AddScoped<ISeedService, SeedService>();
+builder.Services.AddScoped<JobSubmission>();
 
 builder.AddBiomatcha(inputDir, outputDir);
 
@@ -533,6 +531,7 @@ app.MapGet("/jobs", async (HttpRequest request, DataContext db) =>
             GenerateMesh = j.GenerateMesh,
             GenerateParticleMesh = j.GenerateParticleMesh,
             ClusterExteriorPores = j.ClusterExteriorPores,
+            SegmentationMethod = j.SegmentationMethod,
             SegmentationParams = j.SegmentationParams,
             SourceJobId = j.SourceJobId,
             EndUserId = j.EndUserId,
@@ -606,6 +605,7 @@ app.MapGet("/jobs/{jobId}/children", async (string jobId, DataContext db) =>
             GenerateMesh = j.GenerateMesh,
             GenerateParticleMesh = j.GenerateParticleMesh,
             ClusterExteriorPores = j.ClusterExteriorPores,
+            SegmentationMethod = j.SegmentationMethod,
             SegmentationParams = j.SegmentationParams,
             SourceJobId = j.SourceJobId,
             EndUserId = j.EndUserId,
@@ -626,190 +626,9 @@ app.MapGet("/jobs/{jobId}/children", async (string jobId, DataContext db) =>
     return Results.Ok(children);
 }).AllowClientOrUser();
 
-// Upload file and start job
-app.MapPost("/jobs", async (
-	HttpRequest request, DataContext db, ClaimsPrincipal user,
-	JobService jobService, IBackgroundJobQueue jobQueue) =>
-{
-    if (!request.HasFormContentType)
-        return Results.BadRequest("Content-Type must be multipart/form-data");
-
-    var form = await request.ReadFormAsync();
-    var file = form.Files.GetFile("file");
-
-	var jobId = JobRequestParser.ParseJobId(form);
-    var sourceJobId = JobRequestParser.ParseSourceJobId(form);
-    var jobType = JobRequestParser.ParseJobType(form);
-    if (jobType == JobType.BiomatchaSegmentation)
-        return Results.BadRequest(new { error = "wrong_endpoint", message = "Submit BioMATCHA jobs to POST /jobs/biomatcha." });
-    var dxValue = JobRequestParser.ParseDxValue(form);
-    var generateMesh = JobRequestParser.ParseGenerateMesh(form);
-    var generateParticleMesh = JobRequestParser.ParseGenerateParticleMesh(form);
-    var clusterExteriorPores = JobRequestParser.ParseClusterExteriorPores(form);
-    var meshWorkflow = jobType == JobType.MeshProcessing
-        ? JobRequestParser.ParseMeshWorkflow(form)
-        : null;
-    var segmentationParams = jobType == JobType.ParticleSegmentation
-        ? JobRequestParser.ParseSegmentationParams(form)
-        : null;
-
-    if (string.IsNullOrEmpty(jobId)) return Results.BadRequest("jobId is required");
-    if (await db.Jobs.AnyAsync(j => j.JobId == jobId))
-        return Results.Conflict("A job with this JobId already exists.");
-
-	string fileName;
-    if (!string.IsNullOrEmpty(sourceJobId))
-    {
-        // Source job chaining: resolve input from a completed job's output
-        var sourceJob = await db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.JobId == sourceJobId);
-        if (sourceJob == null)
-            return Results.NotFound($"Source job '{sourceJobId}' not found.");
-
-        if (sourceJob.Status != JobStatus.Completed)
-            return Results.BadRequest($"Source job '{sourceJobId}' must be Completed (current: {sourceJob.Status}).");
-
-        if (string.IsNullOrWhiteSpace(sourceJob.ResultPath))
-            return Results.BadRequest($"Source job '{sourceJobId}' has no output file.");
-
-        if (sourceJob.JobType == JobType.BiomatchaSegmentation
-            && !sourceJob.ResultPath.EndsWith("_lovamap.json", StringComparison.Ordinal))
-            return Results.BadRequest(new
-            {
-                error = "no_lovamap_input",
-                message = sourceJob.ObjectCount == 0
-                    ? $"Job '{sourceJobId}' found no objects, so there is nothing for LOVAMAP to analyze."
-                    : $"Job '{sourceJobId}' was run with exportLovamapJson off, so it has no LOVAMAP input file.",
-            });
-
-        try
-        {
-            fileName = FileService.ResolveSourceJobFile(sourceJob.ResultPath, inputDir);
-        }
-        catch (FileNotFoundException ex)
-        {
-            return Results.BadRequest(ex.Message);
-        }
-    }
-    else if (file != null && file.Length > 0)
-    {
-        // Standard file upload
-        try
-        {
-            fileName = await FileService.SaveUploadedFileAsync(file, inputDir,
-                allowImageFiles: jobType == JobType.ParticleSegmentation);
-        }
-        catch (InvalidOperationException ex)
-        {
-            var errorCode = ex.Message.Contains("File too large") ? "file_too_large"
-                          : ex.Message.Contains("Unsupported file type") ? "unsupported_file_type"
-                          : ex.Message.Contains("size mismatch") ? "upload_failed"
-                          : "validation_error";
-            return Results.BadRequest(new { error = errorCode, message = ex.Message });
-        }
-    }
-    else
-    {
-        return Results.BadRequest(new { error = "missing_input", message = "Provide either 'file' or 'sourceJobId'." });
-    }
-
-    var tokenType = user?.FindFirst("tokenType")?.Value; // "user" or "client"
-    var idClaim = user?.FindFirst(ClaimTypes.NameIdentifier)?.Value;
-    var initiatorType = string.Equals(tokenType, "client", StringComparison.OrdinalIgnoreCase)
-            ? InitiatorType.Client
-            : string.Equals(tokenType, "user", StringComparison.OrdinalIgnoreCase)
-                ? InitiatorType.User
-                : InitiatorType.Unknown;
-
-    Console.WriteLine($"[DEBUG CLAIM] tokenType: {tokenType}, subClaim: {idClaim}, initiatorType: {initiatorType}");
-                
-    // Save job to database
-    var job = new Job
-    {
-		JobId = jobId,
-        FileName = fileName,
-        JobType = jobType,
-        Status = JobStatus.Pending,
-        SubmittedAt = DateTime.UtcNow,
-        InitiatorType = initiatorType,
-        DxValue = dxValue,
-        GenerateMesh = jobType == JobType.ParticleSegmentation ? false : generateMesh,
-        GenerateParticleMesh = jobType == JobType.Lovamap ? generateParticleMesh : false,
-        ClusterExteriorPores = jobType == JobType.Lovamap ? clusterExteriorPores : null,
-        MeshWorkflow = meshWorkflow,
-        SegmentationParams = segmentationParams,
-        SourceJobId = sourceJobId
-    };
-
-    if (job.InitiatorType == InitiatorType.Client)
-    {
-        if (!int.TryParse(idClaim, out var clientIdParsed))
-            return Results.Forbid();
-
-        var client = await db.Clients.FindAsync(clientIdParsed);
-        if (client == null)
-        {
-            Console.WriteLine($"[WARN] Auth token claimed client id='{idClaim}' but no client exists.");
-            return Results.Forbid();
-        }
-
-        job.ClientId = clientIdParsed;
-        job.UserId = null;
-    }
-    else if (job.InitiatorType == InitiatorType.User)
-    {
-        if (string.IsNullOrEmpty(idClaim))
-            return Results.Forbid();
-
-        var dbUser = await db.Users.FindAsync(idClaim);
-        if (dbUser == null)
-        {
-            Console.WriteLine($"[WARN] Auth token claimed user id='{idClaim}' but no user exists.");
-            return Results.Forbid();
-        }
-        job.UserId = dbUser.Id;
-        job.ClientId = null;
-    }
-    else
-    {
-        return Results.Forbid();
-    }
-
-    db.Jobs.Add(job);
-    try
-    {
-        await db.SaveChangesAsync();
-    }
-    catch (DbUpdateException dbEx)
-    {
-        Console.WriteLine($"[ERROR] DbUpdateException saving job: {dbEx}");
-        return Results.Problem("Failed to save job. Please contact support.", statusCode: 400);
-    }
-    
-    var uploadUrl = form["uploadUrl"].ToString();
-    var uploadToken = form["uploadToken"].ToString();
-
-    // await jobService.RunJobAsync(job, dxValue);
-    jobQueue.Enqueue(job, dxValue, uploadUrl, uploadToken);
-    
-    var jobDto = new JobDto {
-        Id = job.Id,
-        JobId = job.JobId,
-        FileName = job.FileName,
-        JobType = job.JobType,
-        Status = job.Status,
-        SubmittedAt = job.SubmittedAt,
-        StartedAt = job.StartedAt,
-        UserId = job.UserId,
-        ClientId = job.ClientId,
-        GenerateMesh = job.GenerateMesh,
-        GenerateParticleMesh = job.GenerateParticleMesh,
-        ClusterExteriorPores = job.ClusterExteriorPores,
-        SegmentationParams = job.SegmentationParams,
-        SourceJobId = job.SourceJobId
-    };
-
-    return Results.Created($"/jobs/by-jobid/{job.JobId ?? job.Id.ToString()}", jobDto);
-}).AllowClientOrUser();
+// Submit a job of any type
+app.MapPost("/jobs", (HttpRequest request, ClaimsPrincipal caller, JobSubmission jobs) => jobs.SubmitAsync(request, caller))
+    .AllowClientOrUser();
 
 // Trigger mesh-processing (unite_meshes) for an existing job by JobId
 app.MapPost("/jobs/{jobId}/mesh-processing", async (
@@ -881,6 +700,9 @@ app.MapPost("/jobs/{jobId}/mesh-generation", async (
 
     if (sourceJob.Status != JobStatus.Completed)
         return Results.BadRequest("Source job must be Completed before mesh generation can run.");
+
+    if (BiomatchaSubmission.WhyNoLovamapFile(sourceJob) is { } noMesh)
+        return Results.BadRequest(new { error = "no_lovamap_input", message = noMesh });
 
     var baseJobId = sourceJob.JobId ?? sourceJob.Id.ToString();
     var meshJobId = $"{baseJobId}-mesh-gen";
@@ -1425,6 +1247,9 @@ app.MapPost("/admin/jobs/{jobId}/generate-previews", async (string jobId, DataCo
     if (job.JobType != JobType.ParticleSegmentation)
         return Results.BadRequest("Previews can only be generated for particle segmentation jobs.");
 
+    if (job.SegmentationMethod == SegmentationMethod.Biomatcha)
+        return Results.BadRequest("Previews are not supported for BioMATCHA jobs yet.");
+
     if (job.Status != JobStatus.Completed)
         return Results.BadRequest($"Job must be completed (current status: {job.Status}).");
 
@@ -1463,7 +1288,8 @@ app.MapPost("/admin/jobs/{jobId}/generate-previews", async (string jobId, DataCo
 app.MapPost("/admin/jobs/backfill-previews", async (DataContext db, JobService jobService, ILogger<Program> logger) =>
 {
     var segJobs = await db.Jobs
-        .Where(j => j.JobType == JobType.ParticleSegmentation && j.Status == JobStatus.Completed)
+        .Where(j => j.JobType == JobType.ParticleSegmentation && j.Status == JobStatus.Completed
+            && j.SegmentationMethod != SegmentationMethod.Biomatcha)
         .ToListAsync();
 
     int generated = 0, skipped = 0, failed = 0;
