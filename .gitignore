@@ -4,3 +4,5 @@ WrapperApi/appsettings.Production.json
 WrapperApi/bin/
 WrapperApi/db/
 WrapperApi/obj/
+WrapperApi.Tests/bin/
+WrapperApi.Tests/obj/

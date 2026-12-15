@@ -62,53 +62,7 @@ namespace WrapperApi.Services
 
                         var result = await _jobService.RunJobAsync(dbJob, dxValue, uploadUrl, uploadToken);
                         
-                        // refresh the job entity from the DB so we don't work with stale tracked entity
-                        var freshJob = await db.Jobs.FindAsync(dbJob.Id);
-                        if (freshJob == null)
-                        {
-                            Console.WriteLine($"[QUEUE] Job {dbJob.Id} not found after run. Skipping updates.");
-                            return;
-                        }
-
-                        if (freshJob.Status == JobStatus.Stopped)
-                        {
-                            Console.WriteLine($"[QUEUE] Job {freshJob.Id} was cancelled during execution. Not retrying.");
-                        }
-                        else if (!result.Success && result.ShouldRetry && freshJob.RetryCount < freshJob.MaxRetries)
-                        {
-                            freshJob.RetryCount++;
-
-                            if (freshJob.Status == JobStatus.Completed && freshJob.JobUploadSucceeded == false)
-                            {
-                                Console.WriteLine($"[RETRY-UPLOAD] Upload-only re-enqueue for job {freshJob.Id} (upload retry {freshJob.RetryCount})");
-                            }
-                            else
-                            {
-                                freshJob.Status = JobStatus.Pending;
-                                Console.WriteLine($"[RETRY-COMPUTE] Re-enqueuing job {freshJob.Id} for recompute (retry {freshJob.RetryCount})");
-                            }
-                            await db.SaveChangesAsync();
-
-                            _jobQueue.Enqueue(freshJob, dxValue, uploadUrl, uploadToken);
-                        }
-                        else if (!result.Success)
-                        {
-                            if (freshJob.Status == JobStatus.Completed && freshJob.JobUploadSucceeded == false)
-                            {
-                                Console.WriteLine($"[WARN] Job {freshJob.Id} completed but upload failed; leaving status Completed.");
-                            }
-                            else
-                            {
-                                freshJob.Status = JobStatus.Failed;
-                                freshJob.CompletedAt = DateTime.UtcNow;
-                                freshJob.ErrorMessage = result.ErrorMessage ?? "Max retries reached";
-                                await db.SaveChangesAsync();
-
-                                Console.WriteLine($"[FAIL] Job {freshJob.Id} failed after max retries.");
-                            }
-                        }
-                        if (result.Success)
-                            Console.WriteLine($"[SUCCESS] Job {freshJob.Id} completed.");
+                        await ApplyResultAsync(db, dbJob, result, dxValue, uploadUrl, uploadToken);
                     }
                     catch (Exception ex)
                     {
@@ -120,6 +74,60 @@ namespace WrapperApi.Services
                     }
                 }, stoppingToken);
             }
+        }
+
+        /// <summary>Retry, fail or leave the job as it is after a run, based on its current state.</summary>
+        internal async Task ApplyResultAsync(DataContext db, Job freshJob, JobRunResult result,
+            string dxValue, string? uploadUrl, string? uploadToken)
+        {
+            // RunJobAsync and cancel requests save through other DbContexts. FindAsync would
+            // return the copy tracked here from before the run, so reload it.
+            await db.Entry(freshJob).ReloadAsync();
+            if (db.Entry(freshJob).State == EntityState.Detached)
+            {
+                Console.WriteLine($"[QUEUE] Job {freshJob.Id} not found after run. Skipping updates.");
+                return;
+            }
+
+            if (freshJob.Status == JobStatus.Stopped)
+            {
+                Console.WriteLine($"[QUEUE] Job {freshJob.Id} was cancelled during execution. Not retrying.");
+            }
+            else if (!result.Success && result.ShouldRetry && freshJob.RetryCount < freshJob.MaxRetries)
+            {
+                freshJob.RetryCount++;
+
+                if (freshJob.Status == JobStatus.Completed && freshJob.JobUploadSucceeded == false)
+                {
+                    Console.WriteLine($"[RETRY-UPLOAD] Upload-only re-enqueue for job {freshJob.Id} (upload retry {freshJob.RetryCount})");
+                }
+                else
+                {
+                    freshJob.Status = JobStatus.Pending;
+                    Console.WriteLine($"[RETRY-COMPUTE] Re-enqueuing job {freshJob.Id} for recompute (retry {freshJob.RetryCount})");
+                }
+                await db.SaveChangesAsync();
+
+                _jobQueue.Enqueue(freshJob, dxValue, uploadUrl, uploadToken);
+            }
+            else if (!result.Success)
+            {
+                if (freshJob.Status == JobStatus.Completed && freshJob.JobUploadSucceeded == false)
+                {
+                    Console.WriteLine($"[WARN] Job {freshJob.Id} completed but upload failed; leaving status Completed.");
+                }
+                else
+                {
+                    freshJob.Status = JobStatus.Failed;
+                    freshJob.CompletedAt = DateTime.UtcNow;
+                    freshJob.ErrorMessage = result.ErrorMessage ?? "Max retries reached";
+                    await db.SaveChangesAsync();
+
+                    Console.WriteLine($"[FAIL] Job {freshJob.Id} failed after max retries.");
+                }
+            }
+            if (result.Success)
+                Console.WriteLine($"[SUCCESS] Job {freshJob.Id} completed.");
         }
     }
 }

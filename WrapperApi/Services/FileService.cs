@@ -1,3 +1,7 @@
+using Microsoft.EntityFrameworkCore;
+using WrapperApi.Data;
+using WrapperApi.Models;
+
 namespace WrapperApi.Services
 {
     public static class FileService
@@ -65,6 +69,20 @@ namespace WrapperApi.Services
             return fileName;
         }
 
+        /// <summary>
+        /// Whether a job other than this one and its own child jobs uses the same files.
+        /// Pass the IDs of jobs that are being deleted together to leave them out.
+        /// </summary>
+        public static Task<bool> IsUsedByAnotherJobAsync(DataContext db, Job job, IReadOnlyCollection<int>? ignoredIds = null)
+        {
+            var childPrefix = $"{job.JobId ?? job.Id.ToString()}-";
+            ignoredIds ??= Array.Empty<int>();
+            return db.Jobs.AnyAsync(j => j.FileName == job.FileName
+                && j.Id != job.Id
+                && !ignoredIds.Contains(j.Id)
+                && (j.JobId == null || !j.JobId.StartsWith(childPrefix)));
+        }
+
         public static bool DeleteInputFile(string inputDir, string fileName)
         {
             var inputPath = Path.Combine(inputDir, fileName);
@@ -91,10 +109,15 @@ namespace WrapperApi.Services
 
             // Strip extension
             var baseFileName = Path.GetFileNameWithoutExtension(fileName);
+            if (string.IsNullOrWhiteSpace(baseFileName) || !Directory.Exists(outputDir))
+                return 0;
+
+            // Results are in "{name}"; older jobs used "{name}_{timestamp}"
             var pattern = $"{baseFileName}_";
 
             var matchingDirs = Directory.GetDirectories(outputDir)
-                .Where(d => Path.GetFileName(d).StartsWith(pattern));
+                .Where(d => Path.GetFileName(d) == baseFileName
+                    || Path.GetFileName(d).StartsWith(pattern, StringComparison.Ordinal));
 
             foreach (var dir in matchingDirs)
             {

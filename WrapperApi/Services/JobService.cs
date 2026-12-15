@@ -264,6 +264,8 @@ namespace WrapperApi.Services
 					{
 						Console.WriteLine($"[PREVIEW] Generating preview for segmentation job {dbJob.Id}");
 						var previewResult = await RunPreviewGenerationAsync(dbJob, hostInputDir, hostOutputDir);
+						if (await WasCancelledAsync(db, dbJob.Id))
+							return new JobRunResult(false, false, "Job was cancelled");
 						if (!previewResult.Succeeded)
 						{
 							// Preview failure means bad input — don't retry
@@ -306,6 +308,9 @@ namespace WrapperApi.Services
 						hostOutputDir,
 						writePoreMeshes: dbJob.GenerateMesh)
 				};
+				if (await WasCancelledAsync(db, dbJob.Id))
+					return new JobRunResult(false, false, "Job was cancelled");
+
 				dbJob.CompletedAt = DateTime.UtcNow;
 				try
 				{
@@ -318,11 +323,6 @@ namespace WrapperApi.Services
 
 				if (!computeResult.Succeeded)
 				{
-					// Check if the job was cancelled while running
-					await db.Entry(dbJob).ReloadAsync();
-					if (dbJob.Status == JobStatus.Stopped)
-						return new JobRunResult(false, false, "Job was cancelled");
-
 					// [INPUT] errors are permanent (no retry); all others are potentially transient
 					var shouldRetry = computeResult.ErrorMessage?.StartsWith("[INPUT]") != true;
 					dbJob.Status = JobStatus.Failed;
@@ -469,6 +469,10 @@ namespace WrapperApi.Services
 			}
 		}
 
+		/// <summary>Reads the saved status: a cancel request is saved through another DbContext.</summary>
+		private static Task<bool> WasCancelledAsync(DataContext db, int jobId) =>
+			db.Jobs.AsNoTracking().AnyAsync(j => j.Id == jobId && j.Status == JobStatus.Stopped);
+
 		public async Task<bool> CancelJobAsync(int jobId)
 		{
 			var result = await CancelJobWithCascadeAsync(jobId);
@@ -533,8 +537,14 @@ namespace WrapperApi.Services
 			// 6. Optional file cleanup (after all containers stopped)
 			if (cleanupFiles)
 			{
-				result.InputFileDeleted = FileService.DeleteInputFile(_inputDir, parentJob.FileName);
-				result.OutputDirsDeleted = FileService.DeleteMatchingOutputDirs(_outputDir, parentJob.FileName);
+				// Mesh jobs share their parent's files, so cancelling one must not delete the parent's results.
+				if (await FileService.IsUsedByAnotherJobAsync(db, parentJob))
+					Console.WriteLine($"[CANCEL] Keeping files of job {jobId}: another job uses them.");
+				else
+				{
+					result.InputFileDeleted = FileService.DeleteInputFile(_inputDir, parentJob.FileName);
+					result.OutputDirsDeleted = FileService.DeleteMatchingOutputDirs(_outputDir, parentJob.FileName);
+				}
 			}
 
 			// 7. Single save for all DB changes

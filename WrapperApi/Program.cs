@@ -901,8 +901,13 @@ app.MapDelete("/jobs", async (HttpRequest request, DataContext db) =>
     int fileDeleteCount = 0;
     int outputDirDeleteCount = 0;
 
+    var deletedIds = jobsToDelete.Select(j => j.Id).ToList();
     foreach (var job in jobsToDelete)
     {
+        // Mesh jobs share their parent's files; keep them while a remaining job needs them
+        if (await FileService.IsUsedByAnotherJobAsync(db, job, deletedIds))
+            continue;
+
         // Delete input file
         if (FileService.DeleteInputFile(inputDir, job.FileName))
             fileDeleteCount++;
@@ -966,8 +971,10 @@ app.MapDelete("/jobs/{jobId}", async (string jobId, DataContext db) =>
     if (job.Status == JobStatus.Running)
         return Results.BadRequest("Cannot delete a running job. Cancel the job first.");
 
-    var inputFileDeleted = FileService.DeleteInputFile(inputDir, job.FileName);
-    var outputDirsDeleted = FileService.DeleteMatchingOutputDirs(outputDir, job.FileName);
+    // Mesh jobs share their parent's files; deleting one must not remove the parent's results
+    var filesInUse = await FileService.IsUsedByAnotherJobAsync(db, job);
+    var inputFileDeleted = !filesInUse && FileService.DeleteInputFile(inputDir, job.FileName);
+    var outputDirsDeleted = filesInUse ? 0 : FileService.DeleteMatchingOutputDirs(outputDir, job.FileName);
 
     db.Jobs.Remove(job);
     await db.SaveChangesAsync();
