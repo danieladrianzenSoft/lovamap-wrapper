@@ -11,7 +11,7 @@ namespace WrapperApi.Services
         private readonly IBackgroundJobQueue _jobQueue;
         private readonly JobService _jobService;
         private readonly SemaphoreSlim _semaphore;
-        private const int MaxConcurrentJobs = 1;
+        private const int MaxConcurrentJobs = 2;
 
         public BackgroundJobService(IServiceScopeFactory scopeFactory, IWebHostEnvironment env, IBackgroundJobQueue jobQueue, JobService jobService)
         {

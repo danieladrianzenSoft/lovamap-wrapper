@@ -384,7 +384,13 @@ app.MapPost("/users",
 // Get all jobs
 app.MapGet("/jobs", async (HttpRequest request, DataContext db) =>
 {
-    // Parse query parameters (simple handling for date-only like "2024-03-01")
+    // --- Caller identity (for ownership scoping) ---
+    var caller = request.HttpContext.User;
+    var tokenType = caller.FindFirst("tokenType")?.Value;
+    var idClaim = caller.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+    bool isAdmin = caller.IsInRole("Admin") || caller.IsInRole("Developer");
+
+    // --- Date range filtering ---
     DateTime? ParseAsUtcDateOrDateTime(string key, bool endOfDayIfDateOnly = false)
     {
         if (!request.Query.ContainsKey(key)) return null;
@@ -409,11 +415,9 @@ app.MapGet("/jobs", async (HttpRequest request, DataContext db) =>
         return DateTime.SpecifyKind(parsed, DateTimeKind.Utc);
     }
 
-    // Usage
     DateTime? start = ParseAsUtcDateOrDateTime("start", endOfDayIfDateOnly: false);
     DateTime? end   = ParseAsUtcDateOrDateTime("end",   endOfDayIfDateOnly: true);
 
-    // Determine final start and end values (UTC)
     var now = DateTime.UtcNow;
     if (start == null && end == null)
     {
@@ -429,13 +433,68 @@ app.MapGet("/jobs", async (HttpRequest request, DataContext db) =>
         start = end.Value.AddDays(-7);
     }
 
-    // Make non-null local values for EF comparisons
     var startUtc = DateTime.SpecifyKind(start!.Value, DateTimeKind.Utc);
     var endUtc   = DateTime.SpecifyKind(end!.Value,   DateTimeKind.Utc);
 
-    var jobs = await db.Jobs
-        .Where(j => j.SubmittedAt >= startUtc && j.SubmittedAt <= endUtc)
-        .OrderByDescending(j => j.SubmittedAt)
+    // --- Build query ---
+    var query = db.Jobs
+        .AsNoTracking()
+        .Where(j => j.SubmittedAt >= startUtc && j.SubmittedAt <= endUtc);
+
+    // Ownership scoping: admins/developers see all jobs, others see only their own.
+    if (!isAdmin)
+    {
+        if (string.Equals(tokenType, "client", StringComparison.OrdinalIgnoreCase)
+            && int.TryParse(idClaim, out var callerClientId))
+        {
+            query = query.Where(j => j.ClientId == callerClientId);
+        }
+        else if (string.Equals(tokenType, "user", StringComparison.OrdinalIgnoreCase)
+                 && !string.IsNullOrEmpty(idClaim))
+        {
+            query = query.Where(j => j.UserId == idClaim);
+        }
+        else
+        {
+            return Results.Forbid();
+        }
+    }
+
+    // --- Status filtering (comma-separated, e.g. ?status=Failed,Completed) ---
+    if (request.Query.ContainsKey("status"))
+    {
+        var statusParam = request.Query["status"].ToString();
+        var parsed = statusParam
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(s => Enum.TryParse<JobStatus>(s, ignoreCase: true, out var v) ? v : (JobStatus?)null)
+            .Where(v => v.HasValue)
+            .Select(v => v!.Value)
+            .ToList();
+
+        if (parsed.Count > 0)
+            query = query.Where(j => parsed.Contains(j.Status));
+    }
+
+    query = query.OrderByDescending(j => j.SubmittedAt);
+
+    // --- Pagination ---
+    int page = 1;
+    int limit = 50;
+    if (request.Query.ContainsKey("page") && int.TryParse(request.Query["page"], out var p) && p >= 1)
+        page = p;
+    if (request.Query.ContainsKey("limit") && int.TryParse(request.Query["limit"], out var l) && l >= 1)
+        limit = Math.Min(l, 200); // cap at 200
+
+    var totalCount = await query.CountAsync();
+
+    // --- Projection (exclude StdOut/StdErr unless ?include=logs) ---
+    bool includeLogs = string.Equals(
+        request.Query.ContainsKey("include") ? request.Query["include"].ToString() : "",
+        "logs", StringComparison.OrdinalIgnoreCase);
+
+    var jobs = await query
+        .Skip((page - 1) * limit)
+        .Take(limit)
         .Select(j => new JobDto
         {
             Id = j.Id,
@@ -449,8 +508,9 @@ app.MapGet("/jobs", async (HttpRequest request, DataContext db) =>
             UserId = j.UserId,
             ClientId = j.ClientId,
             Priority = j.Priority,
-            StdOut = j.StdOut,
-            StdErr = j.StdErr,
+            ErrorMessage = j.ErrorMessage,
+            StdOut = includeLogs ? j.StdOut : null,
+            StdErr = includeLogs ? j.StdErr : null,
             JobUploadSucceeded = j.JobUploadSucceeded,
             HeartbeatPostedAt = j.HeartbeatPostedAt,
             HeartbeatMessage = j.HeartbeatMessage,
@@ -459,13 +519,21 @@ app.MapGet("/jobs", async (HttpRequest request, DataContext db) =>
             MaxRetries = j.MaxRetries,
             GenerateMesh = j.GenerateMesh,
             GenerateParticleMesh = j.GenerateParticleMesh,
+            ClusterExteriorPores = j.ClusterExteriorPores,
             SegmentationParams = j.SegmentationParams,
             SourceJobId = j.SourceJobId
         })
         .ToListAsync();
 
-    return Results.Ok(jobs);
-}).AllowUserRoles("Admin", "Developer");
+    return Results.Ok(new
+    {
+        items = jobs,
+        page,
+        limit,
+        totalCount,
+        totalPages = (int)Math.Ceiling((double)totalCount / limit)
+    });
+}).AllowClientOrUser();
 
 // Get job by ID
 app.MapGet("/jobs/{id}", async (int id, DataContext db) =>
@@ -512,6 +580,7 @@ app.MapGet("/jobs/{jobId}/children", async (string jobId, DataContext db) =>
             MaxRetries = j.MaxRetries,
             GenerateMesh = j.GenerateMesh,
             GenerateParticleMesh = j.GenerateParticleMesh,
+            ClusterExteriorPores = j.ClusterExteriorPores,
             SegmentationParams = j.SegmentationParams,
             SourceJobId = j.SourceJobId
         })
@@ -537,6 +606,7 @@ app.MapPost("/jobs", async (
     var dxValue = JobRequestParser.ParseDxValue(form);
     var generateMesh = JobRequestParser.ParseGenerateMesh(form);
     var generateParticleMesh = JobRequestParser.ParseGenerateParticleMesh(form);
+    var clusterExteriorPores = JobRequestParser.ParseClusterExteriorPores(form);
     var meshWorkflow = jobType == JobType.MeshProcessing
         ? JobRequestParser.ParseMeshWorkflow(form)
         : null;
@@ -615,6 +685,7 @@ app.MapPost("/jobs", async (
         DxValue = dxValue,
         GenerateMesh = jobType == JobType.ParticleSegmentation ? false : generateMesh,
         GenerateParticleMesh = jobType == JobType.Lovamap ? generateParticleMesh : false,
+        ClusterExteriorPores = jobType == JobType.Lovamap ? clusterExteriorPores : false,
         MeshWorkflow = meshWorkflow,
         SegmentationParams = segmentationParams,
         SourceJobId = sourceJobId
@@ -683,6 +754,7 @@ app.MapPost("/jobs", async (
         ClientId = job.ClientId,
         GenerateMesh = job.GenerateMesh,
         GenerateParticleMesh = job.GenerateParticleMesh,
+        ClusterExteriorPores = job.ClusterExteriorPores,
         SegmentationParams = job.SegmentationParams,
         SourceJobId = job.SourceJobId
     };
@@ -850,8 +922,8 @@ app.MapDelete("/jobs", async (HttpRequest request, DataContext db) =>
     });
 }).AllowUserRoles("Admin");
 
-// Cancel a job (stops running container or prevents pending job from executing)
-app.MapPost("/jobs/{jobId}/cancel", async (string jobId, DataContext db, JobService jobService) =>
+// Cancel a job with cascade (stops running container + children, optional file cleanup)
+app.MapPost("/jobs/{jobId}/cancel", async (string jobId, bool? cleanupFiles, DataContext db, JobService jobService) =>
 {
     var job = await db.Jobs.FirstOrDefaultAsync(j => j.JobId == jobId);
     if (job == null)
@@ -860,18 +932,26 @@ app.MapPost("/jobs/{jobId}/cancel", async (string jobId, DataContext db, JobServ
     if (job.Status == JobStatus.Completed || job.Status == JobStatus.Failed || job.Status == JobStatus.Stopped)
         return Results.BadRequest($"Job is not cancellable (current status: {job.Status}).");
 
-    var cancelled = await jobService.CancelJobAsync(job.Id);
-    if (!cancelled)
-        return Results.Problem("Failed to cancel the job.", statusCode: 500);
-
-    // Reload to get updated status
-    await db.Entry(job).ReloadAsync();
+    var result = await jobService.CancelJobWithCascadeAsync(job.Id, cleanupFiles ?? false);
+    if (!result.Success)
+        return Results.Problem(result.Error ?? "Failed to cancel the job.", statusCode: 500);
 
     return Results.Ok(new
     {
         job.Id,
         job.JobId,
-        Status = job.Status.ToString(),
+        Status = "Stopped",
+        PreviousStatus = result.ParentPreviousStatus,
+        ContainerStopped = result.ContainerStopped,
+        CancelledChildren = result.CancelledChildren.Select(c => new
+        {
+            c.Id,
+            c.JobId,
+            c.PreviousStatus,
+            c.ContainerStopped
+        }),
+        InputFileDeleted = result.InputFileDeleted,
+        OutputDirsDeleted = result.OutputDirsDeleted,
         Message = "Job cancelled successfully"
     });
 }).AllowClientOrUser();
@@ -1228,6 +1308,44 @@ app.MapGet("/jobs/{jobId}/previews/{filename}", async (string jobId, string file
         logger.LogError(ex, "Error reading preview file {Filename} for job {JobId}", filename, jobId);
         return Results.StatusCode(500);
     }
+}).AllowClientOrUser();
+
+app.MapPost("/jobs/{jobId}/confirm-threshold", async (string jobId, HttpRequest request, DataContext db, JobService jobService, ILogger<Program> logger) =>
+{
+    if (string.IsNullOrWhiteSpace(jobId))
+        return Results.BadRequest("jobId is required.");
+
+    // Parse the threshold value from the request body
+    int threshold;
+    try
+    {
+        var body = await System.Text.Json.JsonSerializer.DeserializeAsync<System.Text.Json.JsonElement>(request.Body);
+        if (!body.TryGetProperty("th", out var thProp))
+            return Results.BadRequest("Request body must include 'th' (threshold value).");
+
+        threshold = thProp.ValueKind == System.Text.Json.JsonValueKind.Number
+            ? thProp.GetInt32()
+            : int.Parse(thProp.GetString()!);
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest($"Invalid request body: {ex.Message}");
+    }
+
+    var job = await db.Jobs.FirstOrDefaultAsync(j => j.JobId == jobId);
+    if (job == null)
+        return Results.NotFound($"Job with JobId '{jobId}' not found.");
+
+    if (job.Status != JobStatus.AwaitingThreshold)
+        return Results.BadRequest($"Job is not awaiting threshold selection (current status: {job.Status}).");
+
+    var (succeeded, errorMessage) = await jobService.ConfirmThresholdAsync(job.Id, threshold);
+
+    if (!succeeded)
+        return Results.BadRequest(errorMessage ?? "Failed to confirm threshold.");
+
+    logger.LogInformation("Job {JobId} threshold confirmed: th={Threshold}", jobId, threshold);
+    return Results.Ok(new { jobId, threshold, status = "Pending" });
 }).AllowClientOrUser();
 
 app.MapPost("/admin/jobs/{jobId}/generate-previews", async (string jobId, DataContext db, JobService jobService, ILogger<Program> logger) =>

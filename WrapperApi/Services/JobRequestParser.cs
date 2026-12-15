@@ -27,7 +27,7 @@ namespace WrapperApi.Services
             return null;
         }
 
-        public static string ParseDxValue(IFormCollection form, string defaultValue = "4.0")
+        public static string ParseDxValue(IFormCollection form, string defaultValue = "1")
         {
             return form.TryGetValue("dx", out var dxValue) ? dxValue.ToString() : defaultValue;
         }
@@ -101,9 +101,30 @@ namespace WrapperApi.Services
             return null;
         }
 
+        public static bool ParseClusterExteriorPores(IFormCollection form, bool defaultValue = false)
+        {
+            if (!form.TryGetValue("clusterExteriorPores", out var raw))
+                return defaultValue;
+
+            var value = raw.ToString().Trim();
+            if (string.IsNullOrWhiteSpace(value))
+                return defaultValue;
+
+            if (bool.TryParse(value, out var parsedBool))
+                return parsedBool;
+
+            if (int.TryParse(value, out var parsedInt))
+                return parsedInt != 0;
+
+            var lowered = value.ToLowerInvariant();
+            return lowered is "y" or "yes" ? true
+                 : lowered is "n" or "no" ? false
+                 : defaultValue;
+        }
+
         public static string? ParseSegmentationParams(IFormCollection form)
         {
-            var fields = new[] { "th", "radiusUm", "dxyz", "s2vMax", "dx", "dy", "dz", "fluorescentLabel", "cropBool", "channelNum" };
+            var fields = new[] { "th", "radiusUm", "dxyz", "s2vMax", "dx", "dy", "dz", "fluorescentLabel", "cropBool", "channelNum", "resolution" };
             var dict = new Dictionary<string, string>();
 
             foreach (var field in fields)

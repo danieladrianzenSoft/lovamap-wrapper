@@ -25,6 +25,7 @@ public class JobDto
     public int MaxRetries { get; set; } = 3;
     public bool GenerateMesh { get; set; } = true;
     public bool GenerateParticleMesh { get; set; } = false;
+    public bool ClusterExteriorPores { get; set; } = false;
     public string? SegmentationParams { get; set; }
     public string? SourceJobId { get; set; }
 

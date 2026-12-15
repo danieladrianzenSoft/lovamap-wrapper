@@ -4,6 +4,7 @@ using System.Globalization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using WrapperApi.Data;
+using WrapperApi.Dtos;
 using WrapperApi.Models;
 
 namespace WrapperApi.Services
@@ -253,20 +254,44 @@ namespace WrapperApi.Services
 				// Run preview generation before full segmentation
 				if (dbJob.JobType == JobType.ParticleSegmentation)
 				{
-					Console.WriteLine($"[PREVIEW] Generating preview for segmentation job {dbJob.Id}");
-					var previewResult = await RunPreviewGenerationAsync(dbJob, hostInputDir, hostOutputDir);
-					if (!previewResult.Succeeded)
+					// Skip preview if already generated (e.g. re-run after threshold confirmation)
+					var previewInfoPath = Path.Combine(_outputDir, baseName, "previews", "preview_info.json");
+					if (File.Exists(previewInfoPath))
 					{
-						// Preview failure means bad input — don't retry
-						dbJob.Status = JobStatus.Failed;
-						dbJob.CompletedAt = DateTime.UtcNow;
-						dbJob.ErrorMessage = previewResult.ErrorMessage ?? "[PREVIEW] Preview generation failed";
-						dbJob.StdErr = previewResult.Stderr;
-						dbJob.StdOut = previewResult.Stdout;
-						await db.SaveChangesAsync();
-						return new JobRunResult(false, false, dbJob.ErrorMessage);
+						Console.WriteLine($"[PREVIEW] Preview already exists for job {dbJob.Id}, skipping generation");
 					}
-					Console.WriteLine($"[PREVIEW] Preview generation succeeded for job {dbJob.Id}");
+					else
+					{
+						Console.WriteLine($"[PREVIEW] Generating preview for segmentation job {dbJob.Id}");
+						var previewResult = await RunPreviewGenerationAsync(dbJob, hostInputDir, hostOutputDir);
+						if (!previewResult.Succeeded)
+						{
+							// Preview failure means bad input — don't retry
+							dbJob.Status = JobStatus.Failed;
+							dbJob.CompletedAt = DateTime.UtcNow;
+							dbJob.ErrorMessage = previewResult.ErrorMessage ?? "[PREVIEW] Preview generation failed";
+							dbJob.StdErr = previewResult.Stderr;
+							dbJob.StdOut = previewResult.Stdout;
+							await db.SaveChangesAsync();
+							return new JobRunResult(false, false, dbJob.ErrorMessage);
+						}
+						Console.WriteLine($"[PREVIEW] Preview generation succeeded for job {dbJob.Id}");
+					}
+
+					// NOTE: Threshold preview pause is disabled. When --th is omitted,
+					// the segmentation container auto-computes the threshold via Otsu's
+					// method. The AwaitingThreshold flow (confirm-threshold endpoint,
+					// threshold preview images) is kept in the codebase but deactivated.
+					// To re-enable, uncomment the block below and add --threshold-preview
+					// back to RunPreviewGenerationAsync.
+					//
+					// if (!HasThresholdParam(dbJob) && File.Exists(previewInfoPath) && HasThresholdPreview(previewInfoPath))
+					// {
+					//     Console.WriteLine($"[THRESHOLD] Job {dbJob.Id} pausing for threshold selection");
+					//     dbJob.Status = JobStatus.AwaitingThreshold;
+					//     await db.SaveChangesAsync();
+					//     return new JobRunResult(true, false, null);
+					// }
 				}
 
 				// Compute
@@ -446,47 +471,141 @@ namespace WrapperApi.Services
 
 		public async Task<bool> CancelJobAsync(int jobId)
 		{
-			// Stop the Docker container if running
-			if (_runningContainers.TryGetValue(jobId, out var containerName))
-			{
-				Console.WriteLine($"[CANCEL] Stopping container {containerName} for job {jobId}");
-				try
-				{
-					var stopProcess = new Process
-					{
-						StartInfo = new ProcessStartInfo
-						{
-							FileName = "docker",
-							Arguments = $"stop -t 10 {containerName}",
-							RedirectStandardOutput = true,
-							RedirectStandardError = true,
-							UseShellExecute = false,
-							CreateNoWindow = true
-						}
-					};
-					stopProcess.Start();
-					await stopProcess.WaitForExitAsync();
-					Console.WriteLine($"[CANCEL] Container {containerName} stopped (exit code {stopProcess.ExitCode})");
-				}
-				catch (Exception ex)
-				{
-					Console.WriteLine($"[CANCEL] Failed to stop container {containerName}: {ex.Message}");
-				}
-			}
+			var result = await CancelJobWithCascadeAsync(jobId);
+			return result.Success;
+		}
 
-			// Mark job as Stopped in DB
+		public async Task<CancelResult> CancelJobWithCascadeAsync(int jobId, bool cleanupFiles = false)
+		{
+			var result = new CancelResult { ParentJobId = jobId };
+
 			using var scope = _scopeFactory.CreateScope();
 			var db = scope.ServiceProvider.GetRequiredService<DataContext>();
-			var dbJob = await db.Jobs.FindAsync(jobId);
-			if (dbJob == null)
+
+			// 1. Load parent job
+			var parentJob = await db.Jobs.FindAsync(jobId);
+			if (parentJob == null)
+			{
+				result.Error = $"Job {jobId} not found";
+				return result;
+			}
+
+			result.ParentJobStringId = parentJob.JobId;
+			result.ParentPreviousStatus = parentJob.Status.ToString();
+
+			// 2. Stop parent container (with kill fallback)
+			result.ContainerStopped = await StopContainerAsync(jobId);
+
+			// 3. Find active child jobs by JobId prefix convention
+			var parentStringId = parentJob.JobId ?? parentJob.Id.ToString();
+			var childPrefix = parentStringId + "-";
+			var activeChildren = await db.Jobs
+				.Where(j => j.JobId != null
+					&& j.JobId.StartsWith(childPrefix)
+					&& (j.Status == JobStatus.Pending || j.Status == JobStatus.Running))
+				.ToListAsync();
+
+			// 4. Cancel each child
+			foreach (var child in activeChildren)
+			{
+				var childInfo = new CancelledChildInfo
+				{
+					Id = child.Id,
+					JobId = child.JobId,
+					PreviousStatus = child.Status.ToString()
+				};
+
+				if (child.Status == JobStatus.Running)
+					childInfo.ContainerStopped = await StopContainerAsync(child.Id);
+
+				child.Status = JobStatus.Stopped;
+				child.CompletedAt = DateTime.UtcNow;
+				child.ErrorMessage = $"Cancelled: parent job {parentStringId} was cancelled";
+
+				result.CancelledChildren.Add(childInfo);
+			}
+
+			// 5. Mark parent as Stopped
+			parentJob.Status = JobStatus.Stopped;
+			parentJob.CompletedAt = DateTime.UtcNow;
+			parentJob.ErrorMessage = "Job cancelled by user";
+
+			// 6. Optional file cleanup (after all containers stopped)
+			if (cleanupFiles)
+			{
+				result.InputFileDeleted = FileService.DeleteInputFile(_inputDir, parentJob.FileName);
+				result.OutputDirsDeleted = FileService.DeleteMatchingOutputDirs(_outputDir, parentJob.FileName);
+			}
+
+			// 7. Single save for all DB changes
+			await db.SaveChangesAsync();
+			Console.WriteLine($"[CANCEL] Job {jobId} ({parentStringId}) marked as Stopped with {activeChildren.Count} children cancelled");
+
+			result.Success = true;
+			return result;
+		}
+
+		public async Task<bool> StopContainerAsync(int jobId)
+		{
+			if (!_runningContainers.TryGetValue(jobId, out var containerName))
 				return false;
 
-			dbJob.Status = JobStatus.Stopped;
-			dbJob.CompletedAt = DateTime.UtcNow;
-			dbJob.ErrorMessage = "Job cancelled by user";
-			await db.SaveChangesAsync();
-			Console.WriteLine($"[CANCEL] Job {jobId} marked as Stopped");
-			return true;
+			Console.WriteLine($"[CANCEL] Stopping container {containerName} for job {jobId}");
+
+			// Try graceful stop first (10s grace period, 15s process timeout)
+			var (exitCode, _) = await RunDockerCommandAsync("docker", $"stop -t 10 {containerName}", timeoutMs: 15000);
+			if (exitCode == 0)
+			{
+				Console.WriteLine($"[CANCEL] Container {containerName} stopped gracefully");
+				return true;
+			}
+
+			// Fallback to docker kill
+			Console.WriteLine($"[CANCEL] Graceful stop failed for {containerName}, falling back to docker kill");
+			var (killExit, _) = await RunDockerCommandAsync("docker", $"kill {containerName}", timeoutMs: 5000);
+			if (killExit == 0)
+			{
+				Console.WriteLine($"[CANCEL] Container {containerName} killed");
+				return true;
+			}
+
+			Console.WriteLine($"[CANCEL] Failed to stop/kill container {containerName} for job {jobId}");
+			return false;
+		}
+
+		private static async Task<(int ExitCode, string Output)> RunDockerCommandAsync(string command, string args, int timeoutMs)
+		{
+			try
+			{
+				using var cts = new CancellationTokenSource(timeoutMs);
+				var process = new Process
+				{
+					StartInfo = new ProcessStartInfo
+					{
+						FileName = command,
+						Arguments = args,
+						RedirectStandardOutput = true,
+						RedirectStandardError = true,
+						UseShellExecute = false,
+						CreateNoWindow = true
+					}
+				};
+
+				process.Start();
+				var output = await process.StandardOutput.ReadToEndAsync(cts.Token);
+				await process.WaitForExitAsync(cts.Token);
+				return (process.ExitCode, output);
+			}
+			catch (OperationCanceledException)
+			{
+				Console.WriteLine($"[CANCEL] Docker command timed out after {timeoutMs}ms: {command} {args}");
+				return (-1, "");
+			}
+			catch (Exception ex)
+			{
+				Console.WriteLine($"[CANCEL] Docker command failed: {command} {args} — {ex.Message}");
+				return (-1, "");
+			}
 		}
 
 		private async Task<(bool Succeeded, string Stdout, string Stderr, string? ErrorMessage)>
@@ -530,6 +649,9 @@ namespace WrapperApi.Services
 			if (writePoreMeshes)
 				entrypointArgs.Add("--write-pore-meshes");
 
+			if (!dbJob.ClusterExteriorPores)
+				entrypointArgs.Add("--disable-cluster-exterior-pores");
+
 			// Lovamap passthrough args (no "--" separator needed)
 			entrypointArgs.AddRange(new[]
 			{
@@ -546,7 +668,7 @@ namespace WrapperApi.Services
 			}
 
 			var dockerArgs =
-				"run --rm " +
+				"run --rm --memory 25g " +
 				$"--platform {Quote(platform)} " +
 				$"--name {Quote(containerName)} " +
 				$"--network {Quote(dockerNetwork)} " +
@@ -767,7 +889,7 @@ namespace WrapperApi.Services
 			}
 
 			var dockerArgs =
-				"run --rm " +
+				"run --rm --memory 25g " +
 				$"--platform {Quote(platform)} " +
 				$"--name {Quote(containerName)} " +
 				$"--network {Quote(dockerNetwork)} " +
@@ -842,6 +964,8 @@ namespace WrapperApi.Services
 		{
 			var containerName = $"particle-seg-job-{dbJob.Id}-{Guid.NewGuid()}";
 			var platform = Environment.GetEnvironmentVariable("PLATFORM") ?? "linux/amd64";
+			var wrapperApiUrl = Environment.GetEnvironmentVariable("WRAPPER_API_URL") ?? "http://localhost:8080";
+			var heartbeatToken = Environment.GetEnvironmentVariable("HEARTBEAT_TOKEN") ?? "sdf923lsd";
 			var dockerNetwork = Environment.GetEnvironmentVariable("DOCKER_NETWORK_NAME") ?? "lovamap_core_network";
 			var runAsUid = Environment.GetEnvironmentVariable("JOB_RUN_AS_UID");
 			var runAsGid = Environment.GetEnvironmentVariable("JOB_RUN_AS_GID");
@@ -851,12 +975,16 @@ namespace WrapperApi.Services
 				return (false, string.Empty, string.Empty, "PARTICLE_SEGMENTATION_IMAGE is not set.");
 
 			var fileName = dbJob.FileName;
+			var progressUrl = $"{wrapperApiUrl.TrimEnd('/')}/heartbeat";
 
 			var entrypointArgs = new List<string>
 			{
 				"--filename", Quote(fileName),
 				"--no-plot",
-				"--no-mat"
+				"--no-mat",
+				"--progress-url", Quote(progressUrl),
+				"--job-id", Quote(dbJob.Id.ToString()),
+				"--progress-header", Quote($"X-Heartbeat-Token:{heartbeatToken}")
 			};
 
 			// Parse stored segmentation params and convert to CLI flags
@@ -875,7 +1003,8 @@ namespace WrapperApi.Services
 						["dz"] = "--dz",
 						["fluorescentLabel"] = "--fluorescent-label",
 						["cropBool"] = "--crop-bool",
-						["channelNum"] = "--channel-num"
+						["channelNum"] = "--channel-num",
+						["resolution"] = "--resolution"
 					};
 
 					var parsed = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(dbJob.SegmentationParams);
@@ -898,7 +1027,7 @@ namespace WrapperApi.Services
 			}
 
 			var dockerArgs =
-				"run --rm " +
+				"run --rm --memory 25g " +
 				$"--platform {Quote(platform)} " +
 				$"--name {Quote(containerName)} " +
 				$"--network {Quote(dockerNetwork)} " +
@@ -982,6 +1111,8 @@ namespace WrapperApi.Services
 			{
 				"--filename", Quote(fileName),
 				"--preview-only"
+				// NOTE: --threshold-preview is omitted while using Otsu auto-threshold.
+				// Add it back here if re-enabling the AwaitingThreshold flow.
 			};
 
 			// Pass stored segmentation params so the container can validate
@@ -1001,7 +1132,8 @@ namespace WrapperApi.Services
 						["dz"] = "--dz",
 						["fluorescentLabel"] = "--fluorescent-label",
 						["cropBool"] = "--crop-bool",
-						["channelNum"] = "--channel-num"
+						["channelNum"] = "--channel-num",
+						["resolution"] = "--resolution"
 					};
 
 					var parsed = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(dbJob.SegmentationParams);
@@ -1024,7 +1156,7 @@ namespace WrapperApi.Services
 			}
 
 			var dockerArgs =
-				"run --rm " +
+				"run --rm --memory 25g " +
 				$"--platform {Quote(platform)} " +
 				$"--name {Quote(containerName)} " +
 				$"--network {Quote(dockerNetwork)} " +
@@ -1093,6 +1225,83 @@ namespace WrapperApi.Services
 			var hostOutputDir = Environment.GetEnvironmentVariable("HOST_OUTPUT_DIR") ?? _outputDir;
 			var result = await RunPreviewGenerationAsync(dbJob, hostInputDir, hostOutputDir);
 			return (result.Succeeded, result.ErrorMessage);
+		}
+
+		/// <summary>
+		/// Confirms the threshold value for a job in AwaitingThreshold state,
+		/// updates its SegmentationParams, and re-enqueues it for full segmentation.
+		/// </summary>
+		public async Task<(bool Succeeded, string? ErrorMessage)>
+			ConfirmThresholdAsync(int jobId, int threshold)
+		{
+			using var scope = _scopeFactory.CreateScope();
+			var db = scope.ServiceProvider.GetRequiredService<Data.DataContext>();
+
+			var job = await db.Jobs.FindAsync(jobId);
+			if (job == null)
+				return (false, "Job not found.");
+
+			if (job.Status != JobStatus.AwaitingThreshold)
+				return (false, $"Job is not awaiting threshold (current status: {job.Status}).");
+
+			// Merge th into existing SegmentationParams
+			var paramsDict = new Dictionary<string, string>();
+			if (!string.IsNullOrWhiteSpace(job.SegmentationParams))
+			{
+				try
+				{
+					var existing = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(job.SegmentationParams);
+					if (existing != null)
+						paramsDict = existing;
+				}
+				catch { /* ignore parse errors, start fresh */ }
+			}
+			paramsDict["th"] = threshold.ToString();
+			job.SegmentationParams = System.Text.Json.JsonSerializer.Serialize(paramsDict);
+			job.Status = JobStatus.Pending;
+
+			await db.SaveChangesAsync();
+
+			Console.WriteLine($"[THRESHOLD] Job {jobId} confirmed with th={threshold}, re-enqueuing");
+			_jobQueue.Enqueue(job, job.DxValue ?? "", uploadUrl: null, uploadToken: null);
+
+			return (true, null);
+		}
+
+		/// <summary>
+		/// Checks whether the job's SegmentationParams already contain a "th" value.
+		/// </summary>
+		private static bool HasThresholdParam(Job job)
+		{
+			if (string.IsNullOrWhiteSpace(job.SegmentationParams))
+				return false;
+			try
+			{
+				using var doc = System.Text.Json.JsonDocument.Parse(job.SegmentationParams);
+				return doc.RootElement.TryGetProperty("th", out var thVal)
+					&& !string.IsNullOrWhiteSpace(thVal.GetString());
+			}
+			catch
+			{
+				return false;
+			}
+		}
+
+		/// <summary>
+		/// Checks whether preview_info.json contains a "threshold_preview" section.
+		/// </summary>
+		private static bool HasThresholdPreview(string previewInfoPath)
+		{
+			try
+			{
+				var json = File.ReadAllText(previewInfoPath);
+				using var doc = System.Text.Json.JsonDocument.Parse(json);
+				return doc.RootElement.TryGetProperty("threshold_preview", out _);
+			}
+			catch
+			{
+				return false;
+			}
 		}
 
 		/// <summary>
