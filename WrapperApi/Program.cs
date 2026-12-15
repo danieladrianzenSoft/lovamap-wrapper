@@ -138,7 +138,7 @@ builder.Services.AddScoped<IJwtGeneratorHelper, JwtGeneratorHelper>();
 builder.Services.AddSingleton<HeartbeatCache>();
 builder.Services.AddScoped<ISeedService, SeedService>();
 
-builder.AddBiomatcha();
+builder.AddBiomatcha(inputDir, outputDir);
 
 builder.Services.AddHostedService<BackgroundJobService>();
 builder.Services.AddHostedService<HeartbeatFlusherService>();
@@ -534,7 +534,19 @@ app.MapGet("/jobs", async (HttpRequest request, DataContext db) =>
             GenerateParticleMesh = j.GenerateParticleMesh,
             ClusterExteriorPores = j.ClusterExteriorPores,
             SegmentationParams = j.SegmentationParams,
-            SourceJobId = j.SourceJobId
+            SourceJobId = j.SourceJobId,
+            EndUserId = j.EndUserId,
+            ComputeRequested = j.ComputeRequested,
+            ComputeResolved = j.ComputeResolved,
+            ObjectCount = j.ObjectCount,
+            Warnings = j.Warnings,
+            Coverage = j.Coverage,
+            Purity = j.Purity,
+            ComputeDetails = j.ComputeDetails,
+            OutputFiles = j.OutputFiles,
+            GpuSeconds = db.ComputeUsages.Where(u => u.ModalJobId == j.ModalJobId)
+                .Select(u => new GpuSeconds(u.EstimatedSeconds, u.ContainerSeconds, u.CountedSeconds, u.RefundedAt != null))
+                .FirstOrDefault()
         })
         .ToListAsync();
 
@@ -550,12 +562,12 @@ app.MapGet("/jobs", async (HttpRequest request, DataContext db) =>
 
 // Get job by ID
 app.MapGet("/jobs/{id}", async (int id, DataContext db) =>
-    await db.Jobs.FindAsync(id) is Job job ? Results.Ok(job) : Results.NotFound())
+    await db.Jobs.FindAsync(id) is Job job ? Results.Ok(await job.WithGpuSecondsAsync(db)) : Results.NotFound())
     .AllowClientOrUser();
 
 // Get job by JobID
 app.MapGet("/jobs/by-jobid/{jobId}", async (string jobId, DataContext db) =>
-    await db.Jobs.FirstOrDefaultAsync(j => j.JobId == jobId) is Job job ? Results.Ok(job) : Results.NotFound())
+    await db.Jobs.FirstOrDefaultAsync(j => j.JobId == jobId) is Job job ? Results.Ok(await job.WithGpuSecondsAsync(db)) : Results.NotFound())
     .AllowClientOrUser();
 
 // Get child jobs for a given parent job
@@ -595,7 +607,19 @@ app.MapGet("/jobs/{jobId}/children", async (string jobId, DataContext db) =>
             GenerateParticleMesh = j.GenerateParticleMesh,
             ClusterExteriorPores = j.ClusterExteriorPores,
             SegmentationParams = j.SegmentationParams,
-            SourceJobId = j.SourceJobId
+            SourceJobId = j.SourceJobId,
+            EndUserId = j.EndUserId,
+            ComputeRequested = j.ComputeRequested,
+            ComputeResolved = j.ComputeResolved,
+            ObjectCount = j.ObjectCount,
+            Warnings = j.Warnings,
+            Coverage = j.Coverage,
+            Purity = j.Purity,
+            ComputeDetails = j.ComputeDetails,
+            OutputFiles = j.OutputFiles,
+            GpuSeconds = db.ComputeUsages.Where(u => u.ModalJobId == j.ModalJobId)
+                .Select(u => new GpuSeconds(u.EstimatedSeconds, u.ContainerSeconds, u.CountedSeconds, u.RefundedAt != null))
+                .FirstOrDefault()
         })
         .ToListAsync();
 
@@ -646,6 +670,16 @@ app.MapPost("/jobs", async (
 
         if (string.IsNullOrWhiteSpace(sourceJob.ResultPath))
             return Results.BadRequest($"Source job '{sourceJobId}' has no output file.");
+
+        if (sourceJob.JobType == JobType.BiomatchaSegmentation
+            && !sourceJob.ResultPath.EndsWith("_lovamap.json", StringComparison.Ordinal))
+            return Results.BadRequest(new
+            {
+                error = "no_lovamap_input",
+                message = sourceJob.ObjectCount == 0
+                    ? $"Job '{sourceJobId}' found no objects, so there is nothing for LOVAMAP to analyze."
+                    : $"Job '{sourceJobId}' was run with exportLovamapJson off, so it has no LOVAMAP input file.",
+            });
 
         try
         {
@@ -904,7 +938,9 @@ app.MapDelete("/jobs", async (HttpRequest request, DataContext db) =>
                 bool.TryParse(query["force"], out var forceParsed) && forceParsed;
 
     var jobQuery = db.Jobs.AsQueryable()
-        .Where(j => j.SubmittedAt <= start);
+        .Where(j => j.SubmittedAt <= start)
+        // Not even with force: the run on Modal would go on, and nobody could stop it
+        .Where(j => j.ModalJobId == null || (j.Status != JobStatus.Pending && j.Status != JobStatus.Running));
 
     if (!force)
     {
@@ -943,7 +979,8 @@ app.MapDelete("/jobs", async (HttpRequest request, DataContext db) =>
 }).AllowUserRoles("Admin");
 
 // Cancel a job with cascade (stops running container + children, optional file cleanup)
-app.MapPost("/jobs/{jobId}/cancel", async (string jobId, bool? cleanupFiles, DataContext db, JobService jobService) =>
+app.MapPost("/jobs/{jobId}/cancel", async (string jobId, bool? cleanupFiles, DataContext db, JobService jobService,
+    ClaimsPrincipal caller, ModalJobRunner modalJobs) =>
 {
     var job = await db.Jobs.FirstOrDefaultAsync(j => j.JobId == jobId);
     if (job == null)
@@ -951,6 +988,9 @@ app.MapPost("/jobs/{jobId}/cancel", async (string jobId, bool? cleanupFiles, Dat
 
     if (job.Status == JobStatus.Completed || job.Status == JobStatus.Failed || job.Status == JobStatus.Stopped)
         return Results.BadRequest($"Job is not cancellable (current status: {job.Status}).");
+
+    if (job.ModalJobId != null)
+        return await BiomatchaEndpoints.CancelAsync(job, caller, db, modalJobs);
 
     var result = await jobService.CancelJobWithCascadeAsync(job.Id, cleanupFiles ?? false);
     if (!result.Success)
@@ -985,6 +1025,8 @@ app.MapDelete("/jobs/{jobId}", async (string jobId, DataContext db) =>
 
     if (job.Status == JobStatus.Running)
         return Results.BadRequest("Cannot delete a running job. Cancel the job first.");
+    if (job.ModalJobId != null && job.Status == JobStatus.Pending)
+        return Results.BadRequest("Cannot delete an unfinished cloud GPU job. Cancel the job first.");
 
     // Mesh jobs share their parent's files; deleting one must not remove the parent's results
     var filesInUse = await FileService.IsUsedByAnotherJobAsync(db, job);
@@ -1044,6 +1086,7 @@ app.MapGet("/jobs/{jobId}/raw-results", async (string jobId, DataContext db, ILo
         {
             ".glb" => "model/gltf-binary",
             ".proto" => "application/x-protobuf",
+            ".tif" => "image/tiff",
             _ => "application/json"
         };
         var fileName = Path.GetFileName(path);
@@ -1484,7 +1527,7 @@ app.MapPost("/admin/jobs/backfill-previews", async (DataContext db, JobService j
     return Results.Ok(new { total = segJobs.Count, generated, skipped, failed, failures });
 }).AllowUserRoles("Admin");
 
-app.MapBiomatcha(inputDir);
+app.MapBiomatcha();
 
 app.MapPost("/heartbeat", async (HttpRequest request, HeartbeatCache cache) =>
 {

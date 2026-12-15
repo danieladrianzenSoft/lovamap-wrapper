@@ -32,6 +32,11 @@ public sealed class ApiFixture : IAsyncLifetime
 
     public async Task InitializeAsync()
     {
+        // Local jobs fail at once instead of starting real containers on this machine
+        var docker = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "bin")).FullName, "docker");
+        File.WriteAllText(docker, "#!/bin/sh\nexit 1\n");
+        File.SetUnixFileMode(docker, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
         var data = Path.Combine(_root, "db");
         var port = FreePort();
         using (var initdb = Run("initdb", ["-D", data, "-U", "postgres", "-A", "trust", "--no-sync", "-E", "UTF8"]))
@@ -52,7 +57,7 @@ public sealed class ApiFixture : IAsyncLifetime
         var port = FreePort();
         var environment = new Dictionary<string, string>
         {
-            ["PATH"] = Environment.GetEnvironmentVariable("PATH") ?? "",
+            ["PATH"] = $"{Path.Combine(_root, "bin")}:{Environment.GetEnvironmentVariable("PATH")}",
             ["HOME"] = _root,
             ["DOTNET_ROLL_FORWARD"] = "Major",
             ["ASPNETCORE_ENVIRONMENT"] = "Testing",

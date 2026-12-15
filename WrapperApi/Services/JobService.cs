@@ -161,16 +161,24 @@ namespace WrapperApi.Services
 							Console.WriteLine($"[PATCH] Renamed beads → bead_data");
 						}
 
+						// BioMATCHA writes domain_size as bounds. LOVAMAP would read the first three
+						// values as the size, find a 0 and refuse the file.
+						var size = obj.TryGetProperty("domain_size", out var domSize) ? SizeFromBounds(domSize) : null;
+						if (size != null)
+						{
+							EnsureParsed();
+							target!["domain_size"] = new System.Text.Json.Nodes.JsonArray(size[0], size[1], size[2]);
+							patched = true;
+							Console.WriteLine($"[PATCH] Changed domain_size from bounds to sizes");
+						}
+
 						// Inject voxel_count from domain_size / voxel_size
 						if (!obj.TryGetProperty("voxel_count", out _) &&
-							obj.TryGetProperty("domain_size", out var domSize) &&
+							domSize.ValueKind == System.Text.Json.JsonValueKind.Array &&
 							obj.TryGetProperty("voxel_size", out var voxSize))
 						{
 							EnsureParsed();
-							var ds = new double[3];
-							int i = 0;
-							foreach (var el in domSize.EnumerateArray())
-								ds[i++] = el.GetDouble();
+							var ds = size ?? domSize.EnumerateArray().Select(el => el.GetDouble()).ToArray();
 							var vs = voxSize.GetDouble();
 							var voxelCount = (long)Math.Round(ds[0] / vs)
 								* (long)Math.Round(ds[1] / vs)
@@ -469,6 +477,15 @@ namespace WrapperApi.Services
 			}
 		}
 
+		/// <summary>[x0, x1, y0, y1, z0, z1] as sizes. Null if the value is not in that form.</summary>
+		internal static double[]? SizeFromBounds(System.Text.Json.JsonElement domainSize)
+		{
+			if (domainSize.ValueKind != System.Text.Json.JsonValueKind.Array || domainSize.GetArrayLength() != 6)
+				return null;
+			var bounds = domainSize.EnumerateArray().Select(el => el.GetDouble()).ToArray();
+			return new[] { bounds[1] - bounds[0], bounds[3] - bounds[2], bounds[5] - bounds[4] };
+		}
+
 		/// <summary>Reads the saved status: a cancel request is saved through another DbContext.</summary>
 		private static Task<bool> WasCancelledAsync(DataContext db, int jobId) =>
 			db.Jobs.AsNoTracking().AnyAsync(j => j.Id == jobId && j.Status == JobStatus.Stopped);
@@ -506,6 +523,7 @@ namespace WrapperApi.Services
 			var activeChildren = await db.Jobs
 				.Where(j => j.JobId != null
 					&& j.JobId.StartsWith(childPrefix)
+					&& j.ModalJobId == null // only ModalJobRunner may end those
 					&& (j.Status == JobStatus.Pending || j.Status == JobStatus.Running))
 				.ToListAsync();
 
@@ -1582,7 +1600,7 @@ namespace WrapperApi.Services
 		/// Fire-and-forget: spawns an Alpine container to copy job files from local disk to NFS.
 		/// Logs warnings on failure but never throws or blocks the caller.
 		/// </summary>
-		private void FireAndForgetNfsSync(string baseName, string? fileName, int jobId, bool removeOutput)
+		internal void FireAndForgetNfsSync(string baseName, string? fileName, int jobId, bool removeOutput)
 		{
 			_ = Task.Run(async () =>
 			{

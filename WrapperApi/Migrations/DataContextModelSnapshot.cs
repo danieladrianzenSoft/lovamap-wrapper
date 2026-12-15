@@ -359,6 +359,9 @@ namespace WrapperApi.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.Property<bool>("NeedsReview")
+                        .HasColumnType("boolean");
+
                     b.Property<DateTime?>("RefundedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -367,6 +370,9 @@ namespace WrapperApi.Migrations
 
                     b.Property<DateTime>("ReservedAt")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ReviewReason")
+                        .HasColumnType("text");
 
                     b.Property<string>("UserId")
                         .HasColumnType("text");
@@ -463,6 +469,12 @@ namespace WrapperApi.Migrations
 
                     b.Property<string>("ModalCallId")
                         .HasColumnType("text");
+
+                    b.Property<DateTime?>("ModalCheckedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("ModalClosedAt")
+                        .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("ModalJobId")
                         .HasColumnType("text");

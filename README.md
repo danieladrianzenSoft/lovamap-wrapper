@@ -48,7 +48,7 @@ The background service checks for `Stopped` status at dequeue time, so even if a
 | Lovamap | `1` | Core LOVAMAP computation |
 | MeshProcessing | `2` | Mesh unite or mesh generation |
 | ParticleSegmentation | `3` | Particle segmentation workflow |
-| BiomatchaSegmentation | `4` | BioMATCHA 3D segmentation on a GPU (in progress: requests are checked, but not run yet) |
+| BiomatchaSegmentation | `4` | BioMATCHA 3D segmentation on a cloud GPU (Modal), see [BioMATCHA Jobs](#biomatcha-jobs) |
 
 **Child job naming convention**: When a parent job spawns child jobs (e.g., mesh processing), the child `JobId` is formed as `{parentJobId}-{suffix}`:
 
@@ -73,8 +73,8 @@ This convention is used by the cascade cancel feature to find and stop child job
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | `POST` | `/clients` | Admin | Create a new API client |
-| `POST` | `/clients/{clientId}/secrets` | Admin | Generate a new client secret |
-| `GET` | `/clients/{clientId}/secrets` | Admin | List client secrets |
+| `POST` | `/clients/{clientId}/secrets` | Admin, or the client itself | Generate a new client secret |
+| `GET` | `/clients/{clientId}/secrets` | Admin, or the client itself | List client secrets |
 | `DELETE` | `/clients/{clientId}/secrets/{secretId}` | Admin | Revoke a client secret |
 | `POST` | `/clients/connect` | Anonymous | Authenticate with client credentials, returns JWT |
 
@@ -212,10 +212,10 @@ analysis:
 
 Boolean fields accept: `true`/`false`, `1`/`0`, `yes`/`no`, `y`/`n` (case-insensitive).
 
-## BioMATCHA Jobs (in progress)
+## BioMATCHA Jobs
 
 `POST /jobs/biomatcha` takes a multipart form. Images can be up to 1 GB and are written to disk as they
-arrive. Until the Modal client is added, a valid request is answered with 503 `biomatcha_not_available`.
+arrive. The job then runs on a cloud GPU (Modal).
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
@@ -232,6 +232,61 @@ arrive. Until the Modal client is added, a valid request is answered with 503 `b
 | `endUserId` | no | | User to count cloud GPU time for. Only accepted from clients that an admin has marked with `PUT /admin/clients/{clientId}/can-act-for-users` and `{ "allowed": true }`. Without it, the client's own shared quota is used. |
 
 Errors are `{ "error", "message" }`. Unknown fields are refused, so that a typo is not silently ignored.
+
+### Following a job
+
+Poll `GET /jobs/by-jobid/{jobId}`. `heartbeatMessage` shows the stage: `uploading`, `queued`, `loading`,
+`segmenting`, `writing`, `downloading`. Modal runs at most 4 jobs at once; the others stay `queued`, which is
+not billed and has no time limit.
+
+Extra fields of a finished job:
+
+| Field | Description |
+|-------|-------------|
+| `objectCount` | Number of objects found |
+| `warnings` | Show these to the user. A `Completed` job can still be a poor segmentation. |
+| `coverage`, `purity` | Quality, 0 to 1. `null` means not available. It does not mean 0 and is no reason for a warning. |
+| `outputFiles` | Names for `GET /jobs/{jobId}/outputs/{name}` |
+| `gpuSeconds` | `estimated`, `container` (time used), `counted` (taken from the quota), `refunded` |
+| `computeRequested`, `computeResolved`, `computeDetails` | Where it ran. `computeDetails` is JSON text. |
+
+The main result (`resultPath`, `/raw-results`) is the LOVAMAP input file, so a LOVAMAP job can use the job as its
+`sourceJobId`. If no objects were found, the job is `Completed` with `objectCount` 0 and a warning, and the result
+is the labels image. Using such a job as a source gives 400 `no_lovamap_input`.
+
+| Method | Endpoint | Auth | Description |
+|--------|----------|------|-------------|
+| `GET` | `/jobs/{jobId}/outputs` | Owner or Admin | List the result files |
+| `GET` | `/jobs/{jobId}/outputs/{name}` | Owner or Admin | Download one result file |
+
+**Cancelling:** `POST /jobs/{jobId}/cancel` answers 202 with status `Cancelling`. Keep polling: the job becomes
+`Stopped`, or `Completed` if it had just finished. `cleanupFiles` has no effect. An unfinished job cannot be
+deleted, not even with `force`.
+
+### Cloud GPU quota
+
+Each account has a monthly limit of GPU seconds (calendar month, UTC). A submission reserves an estimate, which is
+replaced by the time used. Failed and cancelled runs count too, because they are billed. Accounts are a user, a
+client, or an `endUserId` of a client. Over the limit, the answer is 429 `gpu_quota_exceeded` with `usedSeconds`,
+`inFlightSeconds`, `estimateSeconds`, `limitSeconds`, `resetsAt` and `requestMoreUrl`.
+
+| Method | Endpoint | Auth | Description |
+|--------|----------|------|-------------|
+| `GET` | `/users/me/compute-usage` | Client or User | Usage this month. Trusted clients can add `?endUserId=`. |
+| `GET` | `/admin/compute-usage?month=2026-12` | Admin | Usage per account, and `needsReview` |
+| `PUT` | `/admin/users/{userId}/compute-quota` | Admin | `{ "monthlyLimitSeconds": 36000, "note": "..." }`. `null` goes back to the default. |
+| `PUT` | `/admin/clients/{clientId}/compute-quota` | Admin | The same for a client, or with `?endUserId=` for one of its users |
+| `POST` | `/admin/jobs/{jobId}/refund` | Admin | Count the job as 0 seconds |
+
+`needsReview` lists jobs whose time may be too high. If a run is killed or times out, Modal measures until the next
+poll, so the time can include a wait of ours, for example while this server was down. `reviewReason` says how long.
+
+### How Modal jobs run
+
+`ModalJobRunner` does the work. Everything it needs is in the database, so it continues after a restart. Modal jobs
+do not use the `MAX_CONCURRENT_JOBS` slots. Network errors are retried with the same Modal job ID, which never starts
+a second run. **A failed run is never repeated automatically**, because every run is billed. Run only one instance of
+this API per database.
 
 ## Tests
 
@@ -255,7 +310,10 @@ the PATH. It does not use your own database, settings or Modal token.
 | `BIOMATCHA_MODAL_URL` | | Base URL of the BioMATCHA Modal API |
 | `BIOMATCHA_MODAL_KEY`, `BIOMATCHA_MODAL_SECRET` | | Modal proxy token (secret). Set them in `.env.production` or `.env.preproduction` in LOVAMAP_Core, never in the repo. |
 | `BIOMATCHA_IMAGE` | | Image for local GPUs, shown in `/info` (not used yet) |
-| `BIOMATCHA_EXPORT_LOVAMAP_JSON_DEFAULT` | `false` | Default of `exportLovamapJson`. Keep it off until BioMATCHA's export handles images with no objects. |
+| `BIOMATCHA_EXPORT_LOVAMAP_JSON_DEFAULT` | `true` | Default of `exportLovamapJson` |
+| `BIOMATCHA_QUOTA_DEFAULT_SECONDS` | `18000` | Monthly cloud GPU seconds per account (tentative) |
+| `BIOMATCHA_QUOTA_REQUEST_URL` | | Where users can ask for more, e.g. `mailto:...`. Returned as `requestMoreUrl`. |
+| `BIOMATCHA_POLL_SECONDS` | `5` | How often running Modal jobs are checked |
 | `HEARTBEAT_TOKEN` | `sdf923lsd` | Token for heartbeat authentication |
 | `DOCKER_NETWORK_NAME` | `lovamap_core_network` | Docker network for job containers |
 | `HOST_INPUT_DIR` | Same as app input dir | Host-mapped input directory for Docker volume mounts |

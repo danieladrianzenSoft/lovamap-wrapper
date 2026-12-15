@@ -29,5 +29,17 @@ public class JobDto
     public string? SegmentationParams { get; set; }
     public string? SourceJobId { get; set; }
 
+    // BioMATCHA jobs only, see Job
+    public string? EndUserId { get; set; }
+    public string? ComputeRequested { get; set; }
+    public string? ComputeResolved { get; set; }
+    public int? ObjectCount { get; set; }
+    public List<string>? Warnings { get; set; }
+    public double? Coverage { get; set; } // null: not available
+    public double? Purity { get; set; }   // null: not available
+    public string? ComputeDetails { get; set; }
+    public List<string>? OutputFiles { get; set; }
+    public GpuSeconds? GpuSeconds { get; set; }
+
     // add only the fields you want to expose
 }

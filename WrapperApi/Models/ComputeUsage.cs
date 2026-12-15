@@ -19,6 +19,8 @@ public class ComputeUsage
     public DateTime? FinishedAt { get; set; }       // null: still in flight
     public double? ContainerSeconds { get; set; }   // reported by Modal
     public double? CountedSeconds { get; set; }     // container seconds x GPU multiplier, 0 if refunded
+    public bool NeedsReview { get; set; }           // the time may be too high: an admin can refund it
+    public string? ReviewReason { get; set; }
     public DateTime? RefundedAt { get; set; }
     public string? RefundedBy { get; set; }
 }

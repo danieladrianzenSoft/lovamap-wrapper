@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace WrapperApi.Biomatcha;
 
 /// <summary>Server settings for BioMATCHA jobs, from environment variables.</summary>
@@ -9,6 +11,12 @@ public class BiomatchaOptions
     public IReadOnlyList<string> ComputeAllowed { get; }
     public string? Image { get; }
     public bool ExportLovamapJsonDefault { get; }
+
+    /// <summary>Monthly cloud GPU time per account, unless an admin set another limit for it.</summary>
+    public int QuotaDefaultSeconds { get; }
+    /// <summary>Shown when the quota is used up, for example a mailto: link.</summary>
+    public string? QuotaRequestUrl { get; }
+    public TimeSpan PollInterval { get; }
 
     public Uri? ModalUrl { get; }
     /// <summary>Secret. Never log it or return it in a response.</summary>
@@ -32,9 +40,17 @@ public class BiomatchaOptions
 
         Image = Value("BIOMATCHA_IMAGE");
 
-        var export = Value("BIOMATCHA_EXPORT_LOVAMAP_JSON_DEFAULT") ?? "false";
+        var export = Value("BIOMATCHA_EXPORT_LOVAMAP_JSON_DEFAULT") ?? "true";
         ExportLovamapJsonDefault = bool.TryParse(export, out var on) ? on
             : throw new InvalidOperationException("BIOMATCHA_EXPORT_LOVAMAP_JSON_DEFAULT must be true or false.");
+
+        QuotaDefaultSeconds = int.TryParse(Value("BIOMATCHA_QUOTA_DEFAULT_SECONDS") ?? "18000",
+            NumberStyles.None, CultureInfo.InvariantCulture, out var quota) ? quota
+            : throw new InvalidOperationException("BIOMATCHA_QUOTA_DEFAULT_SECONDS must be a whole number of seconds.");
+        QuotaRequestUrl = Value("BIOMATCHA_QUOTA_REQUEST_URL");
+        PollInterval = double.TryParse(Value("BIOMATCHA_POLL_SECONDS") ?? "5", NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture, out var poll) && poll is >= 0.1 and <= 60 ? TimeSpan.FromSeconds(poll)
+            : throw new InvalidOperationException("BIOMATCHA_POLL_SECONDS must be between 0.1 and 60.");
 
         if (Value("BIOMATCHA_MODAL_URL") is { } url)
         {

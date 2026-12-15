@@ -11,14 +11,22 @@ namespace WrapperApi.Tests;
 [Collection("api")]
 public class BiomatchaApiTests(ApiFixture api) : IAsyncLifetime
 {
-    private const string Key = "wk-test-key-value", Secret = "ws-test-secret-value";
+    private const string Key = FakeModal.Key, Secret = FakeModal.Secret;
     private ApiProcess _server = null!;
+    private FakeModal _modal = null!;
 
-    public async Task InitializeAsync() => _server = await api.StartApiAsync(
-        ("BIOMATCHA_MODAL_URL", "https://modal.example.org"),
-        ("BIOMATCHA_MODAL_KEY", Key), ("BIOMATCHA_MODAL_SECRET", Secret));
+    public async Task InitializeAsync()
+    {
+        _modal = await FakeModal.StartAsync();
+        _server = await api.StartApiAsync(("BIOMATCHA_MODAL_URL", _modal.Url.ToString()),
+            ("BIOMATCHA_MODAL_KEY", Key), ("BIOMATCHA_MODAL_SECRET", Secret));
+    }
 
-    public async Task DisposeAsync() => await _server.DisposeAsync();
+    public async Task DisposeAsync()
+    {
+        await _server.DisposeAsync();
+        await _modal.DisposeAsync();
+    }
 
     private static MultipartFormDataContent Form(HttpContent? file = null, params (string Key, string Value)[] extra)
     {
@@ -40,20 +48,22 @@ public class BiomatchaApiTests(ApiFixture api) : IAsyncLifetime
     {
         var response = await http.PostAsync(path, form);
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
-        return ((int)response.StatusCode, body.GetProperty("error").GetString()!);
+        return ((int)response.StatusCode, response.IsSuccessStatusCode ? "" : body.GetProperty("error").GetString()!);
     }
 
-    private static readonly (int, string) Accepted = (503, "biomatcha_not_available"); // until jobs can be run
+    private static readonly (int, string) Accepted = (201, "");
 
     [Fact]
-    public async Task A_valid_request_passes_every_check_and_leaves_no_file_behind()
+    public async Task Only_accepted_requests_keep_their_file()
     {
         var (http, _) = await api.UserAsync(on: _server);
         var before = Directory.GetFiles(api.InputDir).Length;
 
-        Assert.Equal(Accepted, await PostAsync(http, Form()));
-
+        Assert.Equal((400, "invalid_parameters"), await PostAsync(http, Form(extra: ("diameterUm", "0"))));
         Assert.Equal(before, Directory.GetFiles(api.InputDir).Length);
+
+        Assert.Equal(Accepted, await PostAsync(http, Form()));
+        Assert.Equal(before + 1, Directory.GetFiles(api.InputDir).Length);
     }
 
     [Fact]

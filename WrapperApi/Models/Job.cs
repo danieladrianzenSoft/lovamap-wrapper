@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations.Schema;
 using System.Text.Json.Serialization;
 
 namespace WrapperApi.Models;
@@ -51,9 +52,16 @@ public class Job
     [JsonIgnore] public string? ModalJobId { get; set; } // our own ID: JobId is chosen by the caller and may repeat between servers
     [JsonIgnore] public string? ModalCallId { get; set; }
     [JsonIgnore] public DateTime? ModalSubmitAttemptedAt { get; set; } // saved before submitting, so an old job is never submitted twice
+    [JsonIgnore] public DateTime? ModalCheckedAt { get; set; } // when Modal last said that the job was queued or running
+    [JsonIgnore] public DateTime? ModalClosedAt { get; set; } // finished and deleted on Modal: nothing left to do
     [JsonIgnore] public DateTime? CancelRequestedAt { get; set; }
 
+    [NotMapped] public GpuSeconds? GpuSeconds { get; set; } // filled in for responses, from ComputeUsage
+
 }
+
+/// <summary>Cloud GPU time of a job. Counted is what is taken from the quota.</summary>
+public record GpuSeconds(double Estimated, double? Container, double? Counted, bool Refunded);
 
 public enum JobType
 {
