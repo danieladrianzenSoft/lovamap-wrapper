@@ -685,7 +685,7 @@ app.MapPost("/jobs", async (
         DxValue = dxValue,
         GenerateMesh = jobType == JobType.ParticleSegmentation ? false : generateMesh,
         GenerateParticleMesh = jobType == JobType.Lovamap ? generateParticleMesh : false,
-        ClusterExteriorPores = jobType == JobType.Lovamap ? clusterExteriorPores : false,
+        ClusterExteriorPores = jobType == JobType.Lovamap ? clusterExteriorPores : null,
         MeshWorkflow = meshWorkflow,
         SegmentationParams = segmentationParams,
         SourceJobId = sourceJobId

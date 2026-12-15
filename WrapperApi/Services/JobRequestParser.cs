@@ -27,7 +27,7 @@ namespace WrapperApi.Services
             return null;
         }
 
-        public static string ParseDxValue(IFormCollection form, string defaultValue = "1")
+        public static string ParseDxValue(IFormCollection form, string defaultValue = "4.0")
         {
             return form.TryGetValue("dx", out var dxValue) ? dxValue.ToString() : defaultValue;
         }
@@ -101,14 +101,15 @@ namespace WrapperApi.Services
             return null;
         }
 
-        public static bool ParseClusterExteriorPores(IFormCollection form, bool defaultValue = false)
+        /// <summary>Null when not given: LOVAMAP then uses its own default, which is on.</summary>
+        public static bool? ParseClusterExteriorPores(IFormCollection form)
         {
             if (!form.TryGetValue("clusterExteriorPores", out var raw))
-                return defaultValue;
+                return null;
 
             var value = raw.ToString().Trim();
             if (string.IsNullOrWhiteSpace(value))
-                return defaultValue;
+                return null;
 
             if (bool.TryParse(value, out var parsedBool))
                 return parsedBool;
@@ -119,7 +120,7 @@ namespace WrapperApi.Services
             var lowered = value.ToLowerInvariant();
             return lowered is "y" or "yes" ? true
                  : lowered is "n" or "no" ? false
-                 : defaultValue;
+                 : null;
         }
 
         public static string? ParseSegmentationParams(IFormCollection form)

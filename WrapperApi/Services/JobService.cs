@@ -649,7 +649,7 @@ namespace WrapperApi.Services
 			if (writePoreMeshes)
 				entrypointArgs.Add("--write-pore-meshes");
 
-			if (!dbJob.ClusterExteriorPores)
+			if (dbJob.ClusterExteriorPores == false)
 				entrypointArgs.Add("--disable-cluster-exterior-pores");
 
 			// Lovamap passthrough args (no "--" separator needed)

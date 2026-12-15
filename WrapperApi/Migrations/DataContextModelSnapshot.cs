@@ -303,7 +303,7 @@ namespace WrapperApi.Migrations
                     b.Property<int?>("ClientId")
                         .HasColumnType("integer");
 
-                    b.Property<bool>("ClusterExteriorPores")
+                    b.Property<bool?>("ClusterExteriorPores")
                         .HasColumnType("boolean");
 
                     b.Property<DateTime?>("CompletedAt")

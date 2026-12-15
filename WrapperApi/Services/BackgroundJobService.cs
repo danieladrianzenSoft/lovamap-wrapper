@@ -11,15 +11,17 @@ namespace WrapperApi.Services
         private readonly IBackgroundJobQueue _jobQueue;
         private readonly JobService _jobService;
         private readonly SemaphoreSlim _semaphore;
-        private const int MaxConcurrentJobs = 2;
+        private readonly int _maxConcurrentJobs;
 
-        public BackgroundJobService(IServiceScopeFactory scopeFactory, IWebHostEnvironment env, IBackgroundJobQueue jobQueue, JobService jobService)
+        public BackgroundJobService(IServiceScopeFactory scopeFactory, IWebHostEnvironment env, IBackgroundJobQueue jobQueue, JobService jobService, IConfiguration configuration)
         {
             _scopeFactory = scopeFactory;
             _jobQueue = jobQueue;
             _jobService = jobService;
             _env = env;
-            _semaphore = new SemaphoreSlim(MaxConcurrentJobs);
+            // Each container may use up to 25 GB of memory, so raise this only if the machine has room.
+            _maxConcurrentJobs = Math.Max(1, configuration.GetValue("MAX_CONCURRENT_JOBS", 1));
+            _semaphore = new SemaphoreSlim(_maxConcurrentJobs);
         }
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -30,7 +32,7 @@ namespace WrapperApi.Services
                 return;
             }
 
-            Console.WriteLine("[QUEUE] Background job service started.");
+            Console.WriteLine($"[QUEUE] Background job service started, {_maxConcurrentJobs} job(s) at once.");
 
             await foreach (var (job, dxValue, uploadUrl, uploadToken) in _jobQueue.ReadAllAsync(stoppingToken))
             {

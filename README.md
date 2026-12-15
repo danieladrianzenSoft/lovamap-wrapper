@@ -205,7 +205,7 @@ analysis:
 | `dx` | string | `"4.0"` | Voxel size |
 | `generateMesh` | bool | `true` | Generate pore meshes (passes `--write-pore-meshes` to lovamap) |
 | `generateParticleMesh` | bool | `false` | Generate particle meshes |
-| `clusterExteriorPores` | bool | `false` | Merge exterior pores connected through surface pores into one pore. When `false` (default), passes `--disable-cluster-exterior-pores` to lovamap so every exterior pore is reported individually. Set to `true` to cluster them. |
+| `clusterExteriorPores` | bool | LOVAMAP's default (on) | Merge exterior pores connected through surface pores into one pore. `false` passes `--disable-cluster-exterior-pores` to lovamap so every exterior pore is reported individually. |
 | `uploadUrl` | string | — | Callback URL for result upload |
 | `uploadToken` | string | — | JWT for authenticated result upload |
 
@@ -222,6 +222,7 @@ Boolean fields accept: `true`/`false`, `1`/`0`, `yes`/`no`, `y`/`n` (case-insens
 | `PARTICLE_SEGMENTATION_IMAGE` | — | Docker image for particle segmentation |
 | `PLATFORM` | `linux/amd64` | Docker platform flag |
 | `WRAPPER_API_URL` | `http://localhost:8080` | URL the wrapper API is reachable at (for heartbeats) |
+| `MAX_CONCURRENT_JOBS` | `1` | Docker jobs run at once. Each container may use up to 25 GB of memory. |
 | `HEARTBEAT_TOKEN` | `sdf923lsd` | Token for heartbeat authentication |
 | `DOCKER_NETWORK_NAME` | `lovamap_core_network` | Docker network for job containers |
 | `HOST_INPUT_DIR` | Same as app input dir | Host-mapped input directory for Docker volume mounts |
