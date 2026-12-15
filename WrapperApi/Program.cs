@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using WrapperApi.Biomatcha;
 using WrapperApi.Data;
 using WrapperApi.Models;
 using WrapperApi.Services;
@@ -137,6 +138,8 @@ builder.Services.AddScoped<IJwtGeneratorHelper, JwtGeneratorHelper>();
 builder.Services.AddSingleton<HeartbeatCache>();
 builder.Services.AddScoped<ISeedService, SeedService>();
 
+builder.AddBiomatcha();
+
 builder.Services.AddHostedService<BackgroundJobService>();
 builder.Services.AddHostedService<HeartbeatFlusherService>();
 
@@ -169,7 +172,7 @@ app.MapGet("/", () => "LOVAMAP wrapper is running");
 app.MapGet("/health", () => { return Results.Ok("LOVAMAP Core is responsive"); });
 
 // Info endpoint — returns current tool versions extracted from Docker image tags
-app.MapGet("/info", () =>
+app.MapGet("/info", (BiomatchaOptions biomatcha, ILocalGpuProbe localGpu) =>
 {
     static string? ExtractTag(string envVar)
     {
@@ -183,7 +186,8 @@ app.MapGet("/info", () =>
     {
         lovamap = ExtractTag("LOVAMAP_IMAGE"),
         segmentationWorkflows = ExtractTag("SEGMENTATION_WORKFLOWS_IMAGE"),
-        particleSegmentation = ExtractTag("PARTICLE_SEGMENTATION_IMAGE")
+        particleSegmentation = ExtractTag("PARTICLE_SEGMENTATION_IMAGE"),
+        biomatcha = BiomatchaEndpoints.Info(biomatcha, localGpu)
     });
 });
 
@@ -603,6 +607,8 @@ app.MapPost("/jobs", async (
 	var jobId = JobRequestParser.ParseJobId(form);
     var sourceJobId = JobRequestParser.ParseSourceJobId(form);
     var jobType = JobRequestParser.ParseJobType(form);
+    if (jobType == JobType.BiomatchaSegmentation)
+        return Results.BadRequest(new { error = "wrong_endpoint", message = "Submit BioMATCHA jobs to POST /jobs/biomatcha." });
     var dxValue = JobRequestParser.ParseDxValue(form);
     var generateMesh = JobRequestParser.ParseGenerateMesh(form);
     var generateParticleMesh = JobRequestParser.ParseGenerateParticleMesh(form);
@@ -1468,6 +1474,8 @@ app.MapPost("/admin/jobs/backfill-previews", async (DataContext db, JobService j
 
     return Results.Ok(new { total = segJobs.Count, generated, skipped, failed, failures });
 }).AllowUserRoles("Admin");
+
+app.MapBiomatcha(inputDir);
 
 app.MapPost("/heartbeat", async (HttpRequest request, HeartbeatCache cache) =>
 {

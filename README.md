@@ -48,6 +48,7 @@ The background service checks for `Stopped` status at dequeue time, so even if a
 | Lovamap | `1` | Core LOVAMAP computation |
 | MeshProcessing | `2` | Mesh unite or mesh generation |
 | ParticleSegmentation | `3` | Particle segmentation workflow |
+| BiomatchaSegmentation | `4` | BioMATCHA 3D segmentation on a GPU (in progress: requests are checked, but not run yet) |
 
 **Child job naming convention**: When a parent job spawns child jobs (e.g., mesh processing), the child `JobId` is formed as `{parentJobId}-{suffix}`:
 
@@ -211,6 +212,32 @@ analysis:
 
 Boolean fields accept: `true`/`false`, `1`/`0`, `yes`/`no`, `y`/`n` (case-insensitive).
 
+## BioMATCHA Jobs (in progress)
+
+`POST /jobs/biomatcha` takes a multipart form. Images can be up to 1 GB and are written to disk as they
+arrive. Until the Modal client is added, a valid request is answered with 503 `biomatcha_not_available`.
+
+| Field | Required | Default | Description |
+|-------|----------|---------|-------------|
+| `file` | yes | | Single-channel 3D stack, `.tif` or `.tiff` |
+| `jobId` | yes | | External job identifier |
+| `objectName` | yes | | `nucleus`, `cell` or `microgel` |
+| `diameterUm` | yes | | Typical object diameter in µm |
+| `dx`, `dz` | yes | | Pixel size and Z step in µm |
+| `dy` | no | | Only checked: must equal `dx` |
+| `fluorescentLabel` | no | `1` | `1`: bright objects, `0`: dark objects |
+| `minimumVolumePercent` | no | `2` for microgels | Removes objects smaller than this percentage of a sphere with the given diameter. `2` means 2%. Nuclei and cells use a fixed minimum volume unless this is given. |
+| `exportLovamapJson` | no | server setting | Also write a LOVAMAP input file |
+| `compute` | no | server setting | `auto`, `local` or `modal` |
+| `endUserId` | no | | User to count cloud GPU time for. Only accepted from clients that an admin has marked with `PUT /admin/clients/{clientId}/can-act-for-users` and `{ "allowed": true }`. Without it, the client's own shared quota is used. |
+
+Errors are `{ "error", "message" }`. Unknown fields are refused, so that a typo is not silently ignored.
+
+## Tests
+
+`dotnet test WrapperApi.Tests` starts the API on a temporary Postgres, so `initdb` and `postgres` must be on
+the PATH. It does not use your own database, settings or Modal token.
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -223,6 +250,12 @@ Boolean fields accept: `true`/`false`, `1`/`0`, `yes`/`no`, `y`/`n` (case-insens
 | `PLATFORM` | `linux/amd64` | Docker platform flag |
 | `WRAPPER_API_URL` | `http://localhost:8080` | URL the wrapper API is reachable at (for heartbeats) |
 | `MAX_CONCURRENT_JOBS` | `1` | Docker jobs run at once. Each container may use up to 25 GB of memory. |
+| `BIOMATCHA_COMPUTE_DEFAULT` | `modal` | Where BioMATCHA jobs run if the request does not say: `auto`, `local` or `modal` |
+| `BIOMATCHA_COMPUTE_ALLOWED` | `modal` | Comma-separated values that a request may use |
+| `BIOMATCHA_MODAL_URL` | | Base URL of the BioMATCHA Modal API |
+| `BIOMATCHA_MODAL_KEY`, `BIOMATCHA_MODAL_SECRET` | | Modal proxy token (secret). Set them in `.env.production` or `.env.preproduction` in LOVAMAP_Core, never in the repo. |
+| `BIOMATCHA_IMAGE` | | Image for local GPUs, shown in `/info` (not used yet) |
+| `BIOMATCHA_EXPORT_LOVAMAP_JSON_DEFAULT` | `false` | Default of `exportLovamapJson`. Keep it off until BioMATCHA's export handles images with no objects. |
 | `HEARTBEAT_TOKEN` | `sdf923lsd` | Token for heartbeat authentication |
 | `DOCKER_NETWORK_NAME` | `lovamap_core_network` | Docker network for job containers |
 | `HOST_INPUT_DIR` | Same as app input dir | Host-mapped input directory for Docker volume mounts |

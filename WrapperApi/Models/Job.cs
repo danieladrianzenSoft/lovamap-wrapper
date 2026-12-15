@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace WrapperApi.Models;
 
 public class Job
@@ -33,6 +35,24 @@ public class Job
     public string? SegmentationParams { get; set; }
     public string? SourceJobId { get; set; }
 
+    // BioMATCHA jobs only
+    public string? EndUserId { get; set; } // user of the client that submitted the job
+    public string? ComputeRequested { get; set; } // "auto", "local" or "modal"
+    public string? ComputeResolved { get; set; } // "local" or "modal", decided at submission
+    public string? InputSha256 { get; set; }
+    public int? ObjectCount { get; set; }
+    public List<string>? Warnings { get; set; } // to show to the user: a completed job can still be a poor segmentation
+    public double? Coverage { get; set; }
+    public double? Purity { get; set; }
+    public string? ComputeDetails { get; set; } // JSON: GPU, code version, memory
+    public List<string>? OutputFiles { get; set; }
+
+    // What is needed to continue a Modal job after a restart
+    [JsonIgnore] public string? ModalJobId { get; set; } // our own ID: JobId is chosen by the caller and may repeat between servers
+    [JsonIgnore] public string? ModalCallId { get; set; }
+    [JsonIgnore] public DateTime? ModalSubmitAttemptedAt { get; set; } // saved before submitting, so an old job is never submitted twice
+    [JsonIgnore] public DateTime? CancelRequestedAt { get; set; }
+
 }
 
 public enum JobType
@@ -41,6 +61,7 @@ public enum JobType
     Lovamap = 1,
     MeshProcessing = 2,
     ParticleSegmentation = 3,
+    BiomatchaSegmentation = 4,
 
 }
 

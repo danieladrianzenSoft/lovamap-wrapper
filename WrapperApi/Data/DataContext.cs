@@ -12,6 +12,8 @@ public class DataContext : IdentityDbContext<User, Role, string>
     public DbSet<Job> Jobs { get; set; }
     public DbSet<Client> Clients { get; set; } = null!;
     public DbSet<ClientSecret> ClientSecrets { get; set; } = null!;
+    public DbSet<ComputeUsage> ComputeUsages { get; set; } = null!;
+    public DbSet<ComputeQuota> ComputeQuotas { get; set; } = null!;
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -43,7 +45,15 @@ public class DataContext : IdentityDbContext<User, Role, string>
             b.HasIndex(j => j.ClientId);
             b.HasIndex(j => j.UserId);
             b.HasIndex(j => j.InitiatorType);
+            b.HasIndex(j => j.ModalJobId).IsUnique();
         });
+
+        builder.Entity<ComputeUsage>(b =>
+        {
+            b.HasIndex(u => u.AccountKey);
+            b.HasIndex(u => u.ModalJobId).IsUnique();
+        });
+        builder.Entity<ComputeQuota>().HasKey(q => q.AccountKey);
     }
 
 }
