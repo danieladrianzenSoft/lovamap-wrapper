@@ -224,10 +224,18 @@ app.MapPost("/clients", async (CreateClientDto dto, DataContext db) =>
     return Results.Created($"/clients/{client.Id}", new { secretId = secret.Id, secret = plainSecret });
 }).AllowUserRoles("Admin");
 
+// A secret lets its holder act as that client, so clients may only list and create their own.
+// Users get here only with the Admin role. Clients get the same answer for a client that is not
+// theirs and one that does not exist.
+static bool CanManageSecrets(ClaimsPrincipal caller, Client? client) =>
+    !caller.HasClaim("tokenType", "client")
+    || (client != null && caller.FindFirst(ClaimTypes.NameIdentifier)?.Value == client.Id.ToString());
+
 // Create a client secret
-app.MapPost("/clients/{clientId}/secrets", async (string clientId, DataContext db) =>
+app.MapPost("/clients/{clientId}/secrets", async (string clientId, DataContext db, ClaimsPrincipal caller) =>
 {
     var client = await db.Clients.Include(c => c.Secrets).SingleOrDefaultAsync(c => c.ClientId == clientId);
+    if (!CanManageSecrets(caller, client)) return Results.Forbid();
     if (client == null) return Results.NotFound();
 
     var plainSecret = ClientSecretHelper.GeneratePlainSecret();
@@ -250,9 +258,10 @@ app.MapPost("/clients/{clientId}/secrets", async (string clientId, DataContext d
 }).AllowClientOrUserRoles("Admin");
 
 // List secrets for a client (no hashes exposed)
-app.MapGet("/clients/{clientId}/secrets", async (string clientId, DataContext db) =>
+app.MapGet("/clients/{clientId}/secrets", async (string clientId, DataContext db, ClaimsPrincipal caller) =>
 {
     var client = await db.Clients.Include(c => c.Secrets).SingleOrDefaultAsync(c => c.ClientId == clientId);
+    if (!CanManageSecrets(caller, client)) return Results.Forbid();
     if (client == null) return Results.NotFound();
 
     var secrets = client.Secrets.Select(s => new
