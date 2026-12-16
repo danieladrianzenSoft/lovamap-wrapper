@@ -395,6 +395,12 @@ namespace WrapperApi.Migrations
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
 
+                    b.Property<string>("BiomatchaCodeVersion")
+                        .HasColumnType("text");
+
+                    b.Property<string>("BiomatchaVersion")
+                        .HasColumnType("text");
+
                     b.Property<DateTime?>("CancelRequestedAt")
                         .HasColumnType("timestamp with time zone");
 

@@ -370,6 +370,89 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
         Assert.Equal(900, (await UsageAsync(job)).ContainerSeconds); // still known for the bill
     }
 
+    [Theory]
+    [InlineData("failed", JobStatus.Failed)]
+    [InlineData("cancelled", JobStatus.Stopped)]
+    [InlineData("succeeded", JobStatus.Completed)]
+    public async Task The_version_is_saved_however_the_job_ends(string end, JobStatus expected)
+    {
+        _modal.Version = ("0.2.0", "abc123def456");
+        var (http, _) = await api.UserAsync(on: await StartAsync());
+        var job = await SubmitAsync(http);
+        var fake = await OnModalAsync(job);
+        _modal.Version = ("0.3.0", "fff"); // a later deployment does not change it
+        if (end == "failed") fake.Fail("segmentation_failed");
+        if (end == "succeeded") fake.Succeed();
+        if (end == "cancelled") await http.PostAsync($"/jobs/{job.JobId}/cancel", null);
+        await UntilAsync(job, expected);
+
+        var one = await http.GetFromJsonAsync<JsonElement>($"/jobs/by-jobid/{job.JobId}");
+        var listed = (await http.GetFromJsonAsync<JsonElement>("/jobs")).GetProperty("items").EnumerateArray()
+            .Single(j => j.GetProperty("jobId").GetString() == job.JobId);
+        foreach (var json in new[] { one, listed })
+            Assert.Equal(("0.2.0", "abc123def456"),
+                (json.GetProperty("biomatchaVersion").GetString(), json.GetProperty("biomatchaCodeVersion").GetString()));
+    }
+
+    [Fact]
+    public async Task Versions_are_optional_and_cannot_fail_a_job()
+    {
+        var (http, _) = await api.UserAsync(on: await StartAsync());
+
+        // As deployed now: only a commit, in the compute details
+        var job = await SubmitAsync(http);
+        var fake = await OnModalAsync(job);
+        fake.Succeed();
+        var state = fake.State.DeepClone().AsObject();
+        state["compute"]!["codeVersion"] = "b06d4a400000";
+        fake.State = state;
+        var done = await UntilAsync(job, JobStatus.Completed);
+        Assert.Equal((null, "b06d4a400000"), (done.BiomatchaVersion, done.BiomatchaCodeVersion));
+
+        var odd = await SubmitAsync(http);
+        fake = await OnModalAsync(odd);
+        fake.Succeed();
+        state = fake.State.DeepClone().AsObject();
+        (state["version"], state["codeVersion"]) = (2, null);
+        fake.State = state;
+        done = await UntilAsync(odd, JobStatus.Completed);
+        Assert.Equal((null, null), (done.BiomatchaVersion, done.BiomatchaCodeVersion));
+    }
+
+    private static async Task<string?> VersionInInfoAsync(ApiProcess server)
+    {
+        using var http = new HttpClient { BaseAddress = server.Url, Timeout = TimeSpan.FromSeconds(5) };
+        return (await http.GetFromJsonAsync<JsonElement>("/info")).GetProperty("biomatcha").GetProperty("version").GetString();
+    }
+
+    [Fact]
+    public async Task Info_shows_the_version_without_waiting_for_Modal()
+    {
+        _modal.Version = ("0.2.0", "abc123def456");
+        var answer = new TaskCompletionSource();
+        _modal.Before = async context =>
+        {
+            if (context.Request.Path == "/version") await answer.Task;
+            return true;
+        };
+        var server = await StartAsync();
+
+        for (var i = 0; i < 5; i++) Assert.Null(await VersionInInfoAsync(server)); // Modal has not answered
+        answer.SetResult();
+        await UntilAsync(async () => await VersionInInfoAsync(server) == "0.2.0", "the version");
+        Assert.Equal(1, _modal.Count("GET /version")); // not once per call
+    }
+
+    [Fact]
+    public async Task Info_has_no_version_while_Modal_does_not_report_one()
+    {
+        var server = await StartAsync();
+        await UntilAsync(() => Task.FromResult(_modal.Count("GET /version") == 1), "the question");
+        await Task.Delay(300);
+        Assert.Null(await VersionInInfoAsync(server));
+        lock (server.Log) Assert.DoesNotContain("Could not get the BioMATCHA version", server.Log.ToString());
+    }
+
     [Fact]
     public async Task A_rejected_token_gives_a_clear_error_before_any_upload()
     {

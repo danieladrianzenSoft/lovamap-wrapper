@@ -18,6 +18,7 @@ public static class BiomatchaEndpoints
         builder.Services.AddScoped<QuotaService>();
         builder.Services.AddScoped<BiomatchaSubmission>();
         builder.Services.AddSingleton(new BiomatchaFolders(inputDir, outputDir));
+        builder.Services.AddSingleton<DeployedVersion>();
         builder.Services.AddSingleton<ModalJobRunner>();
         builder.Services.AddHostedService(services => services.GetRequiredService<ModalJobRunner>());
         builder.Services.AddHttpClient(ModalClient.HttpClientName, http => http.Timeout = Timeout.InfiniteTimeSpan)
@@ -27,11 +28,12 @@ public static class BiomatchaEndpoints
     }
 
     /// <summary>The "biomatcha" part of GET /info, which needs no login: no URLs or secrets.</summary>
-    public static object Info(BiomatchaOptions options, ILocalGpuProbe localGpu)
+    public static object Info(BiomatchaOptions options, ILocalGpuProbe localGpu, DeployedVersion version)
     {
         var gpu = localGpu.Check();
         return new
         {
+            version = version.Get(),
             image = options.Image,
             computeDefault = options.ComputeDefault,
             computeAllowed = options.ComputeAllowed,
@@ -44,6 +46,9 @@ public static class BiomatchaEndpoints
     {
         MapOutputs(app);
         MapUsage(app);
+
+        // Ask for the version now, so that the first GET /info is likely to have it
+        app.Lifetime.ApplicationStarted.Register(() => app.Services.GetRequiredService<DeployedVersion>().Get());
 
         // Let a client (the gateway) submit jobs for its own users, each with their own quota
         app.MapPut("/admin/clients/{clientId}/can-act-for-users", async (

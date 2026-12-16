@@ -65,7 +65,7 @@ This convention is used by the cascade cancel feature to find and stop child job
 |--------|------|------|-------------|
 | `GET` | `/` | Anonymous | Returns "LOVAMAP wrapper is running" |
 | `GET` | `/health` | Anonymous | Health check |
-| `GET` | `/info` | Anonymous | Returns Docker image versions for lovamap, segmentation-workflows, and particle-segmentation |
+| `GET` | `/info` | Anonymous | Returns Docker image versions for lovamap, segmentation-workflows, and particle-segmentation, and the BioMATCHA version deployed on Modal |
 
 ### Client Management
 
@@ -268,6 +268,7 @@ Extra fields of a finished job:
 | `outputFiles` | Names for `GET /jobs/{jobId}/outputs/{name}` |
 | `gpuSeconds` | `estimated`, `container` (time used), `counted` (taken from the quota), `refunded` |
 | `computeRequested`, `computeResolved`, `computeDetails` | Where it ran. `computeDetails` is JSON text. |
+| `biomatchaVersion`, `biomatchaCodeVersion` | Version and git commit that ran, also for failed and cancelled jobs. `null` if Modal did not report them. |
 
 The main result (`resultPath`, `/raw-results`) is the LOVAMAP input file, so a LOVAMAP job can use the job as its
 `sourceJobId`. If no objects were found, the job is `Completed` with `objectCount` 0 and a warning, and the result
@@ -316,6 +317,9 @@ poll, so the time can include a wait of ours, for example while this server was 
 do not use the `MAX_CONCURRENT_JOBS` slots. Network errors are retried with the same Modal job ID, which never starts
 a second run. **A failed run is never repeated automatically**, because every run is billed. Run only one instance of
 this API per database.
+
+**Version:** the number comes from the BioMATCHA repo; nothing is set here. `GET /info` never waits for Modal: it
+returns the last known version and, if that is over 5 minutes old, asks again in the background (`DeployedVersion`).
 
 ## Tests
 

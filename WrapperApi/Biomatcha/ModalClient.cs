@@ -23,8 +23,18 @@ public record ModalFile(string Name, long Size, string Sha256);
 /// <summary>GET /jobs/{id} of the BioMATCHA API. Fields that a state does not have are null.</summary>
 public record ModalJob(
     string State, string? Stage, double? ContainerSeconds, ModalError? Error, List<ModalFile>? Files,
-    int? ObjectCount, List<string>? Warnings, double? Coverage, double? Purity, JsonElement? Compute)
+    int? ObjectCount, List<string>? Warnings, double? Coverage, double? Purity, JsonElement? Compute,
+    JsonElement? Version = null, JsonElement? CodeVersion = null)
 {
+    /// <summary>Version that the job was submitted to. Null from older deployments.</summary>
+    public string? VersionText => ModalClient.Text(Version) ?? InCompute("version");
+    /// <summary>Its git commit. Older deployments only have it in the compute details of successful jobs.</summary>
+    public string? CodeVersionText => ModalClient.Text(CodeVersion) ?? InCompute("codeVersion");
+
+    private string? InCompute(string name) =>
+        Compute is { ValueKind: JsonValueKind.Object } compute && compute.TryGetProperty(name, out var value)
+            ? ModalClient.Text(value) : null;
+
     public bool IsFinal => State is "succeeded" or "failed" or "cancelled";
 }
 
@@ -56,6 +66,24 @@ public class ModalClient(HttpClient http, BiomatchaOptions options)
             // Allowed in, and there is no such job
         }
     }
+
+    /// <summary>The deployed version, or null if this deployment does not report one.</summary>
+    public async Task<string?> GetVersionAsync(CancellationToken cancel)
+    {
+        try
+        {
+            var answer = await CallAsync<Dictionary<string, JsonElement>>(HttpMethod.Get, "version", cancel);
+            return answer.TryGetValue("version", out var version) ? Text(version) : null;
+        }
+        catch (ModalRefused ex) when (ex.Status == HttpStatusCode.NotFound)
+        {
+            return null; // deployed before this route existed
+        }
+    }
+
+    /// <summary>Versions are only for display: one that is not text is ignored, so that it can never fail a job.</summary>
+    internal static string? Text(JsonElement? value) =>
+        value is { ValueKind: JsonValueKind.String } text && !string.IsNullOrWhiteSpace(text.GetString()) ? text.GetString() : null;
 
     /// <summary>Upload the file in parts. Returns the number of parts.</summary>
     public async Task<int> UploadAsync(string id, string path, string expectedSha256, CancellationToken cancel)

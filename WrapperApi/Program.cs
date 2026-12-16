@@ -170,7 +170,7 @@ app.MapGet("/", () => "LOVAMAP wrapper is running");
 app.MapGet("/health", () => { return Results.Ok("LOVAMAP Core is responsive"); });
 
 // Info endpoint — returns current tool versions extracted from Docker image tags
-app.MapGet("/info", (BiomatchaOptions biomatcha, ILocalGpuProbe localGpu) =>
+app.MapGet("/info", (BiomatchaOptions biomatcha, ILocalGpuProbe localGpu, DeployedVersion biomatchaVersion) =>
 {
     static string? ExtractTag(string envVar)
     {
@@ -185,7 +185,7 @@ app.MapGet("/info", (BiomatchaOptions biomatcha, ILocalGpuProbe localGpu) =>
         lovamap = ExtractTag("LOVAMAP_IMAGE"),
         segmentationWorkflows = ExtractTag("SEGMENTATION_WORKFLOWS_IMAGE"),
         particleSegmentation = ExtractTag("PARTICLE_SEGMENTATION_IMAGE"),
-        biomatcha = BiomatchaEndpoints.Info(biomatcha, localGpu)
+        biomatcha = BiomatchaEndpoints.Info(biomatcha, localGpu, biomatchaVersion)
     });
 });
 
@@ -542,6 +542,8 @@ app.MapGet("/jobs", async (HttpRequest request, DataContext db) =>
             Coverage = j.Coverage,
             Purity = j.Purity,
             ComputeDetails = j.ComputeDetails,
+            BiomatchaVersion = j.BiomatchaVersion,
+            BiomatchaCodeVersion = j.BiomatchaCodeVersion,
             OutputFiles = j.OutputFiles,
             GpuSeconds = db.ComputeUsages.Where(u => u.ModalJobId == j.ModalJobId)
                 .Select(u => new GpuSeconds(u.EstimatedSeconds, u.ContainerSeconds, u.CountedSeconds, u.RefundedAt != null))
@@ -616,6 +618,8 @@ app.MapGet("/jobs/{jobId}/children", async (string jobId, DataContext db) =>
             Coverage = j.Coverage,
             Purity = j.Purity,
             ComputeDetails = j.ComputeDetails,
+            BiomatchaVersion = j.BiomatchaVersion,
+            BiomatchaCodeVersion = j.BiomatchaCodeVersion,
             OutputFiles = j.OutputFiles,
             GpuSeconds = db.ComputeUsages.Where(u => u.ModalJobId == j.ModalJobId)
                 .Select(u => new GpuSeconds(u.EstimatedSeconds, u.ContainerSeconds, u.CountedSeconds, u.RefundedAt != null))

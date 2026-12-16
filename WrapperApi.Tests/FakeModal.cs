@@ -25,6 +25,7 @@ public sealed class FakeModal : IAsyncDisposable
         public JsonObject? Request;
         public JsonObject State = new() { ["state"] = "queued" };
         public readonly Dictionary<string, byte[]> Files = [];
+        public (string Version, string CodeVersion)? Version; // deployed when it was submitted
         public volatile int Runs; // how often the GPU function was started
         public volatile bool Deleted;
         public bool Previews; // make preview images too, as newer versions do
@@ -78,6 +79,8 @@ public sealed class FakeModal : IAsyncDisposable
 
     /// <summary>Called before each request. Return false to end it: the hook has answered or cut it off.</summary>
     public Func<HttpContext, Task<bool>> Before { get; set; } = _ => Task.FromResult(true);
+    /// <summary>Null: an older deployment, which has no GET /version and sends no versions with jobs.</summary>
+    public (string Version, string CodeVersion)? Version { get; set; }
     /// <summary>For each submission: true to start the job but lose the answer.</summary>
     public Func<bool> LoseSubmitAnswer { get; set; } = () => false;
     /// <summary>For each download: true to damage it.</summary>
@@ -103,6 +106,8 @@ public sealed class FakeModal : IAsyncDisposable
             await next(context);
         });
 
+        _app.MapGet("/version", () => Version is var (version, code)
+            ? Results.Json(new { version, codeVersion = code }) : Results.Json(new { detail = "Not Found" }, statusCode: 404));
         _app.MapPut("/jobs/{id}/input/{part:int}", async (string id, int part, HttpRequest request) =>
         {
             var job = Jobs.GetOrAdd(id, _ => new());
@@ -126,13 +131,14 @@ public sealed class FakeModal : IAsyncDisposable
                     if (Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant() != request["sha256"]!.GetValue<string>())
                         return Error(400, "invalid_parameters");
                     job.Request = request;
+                    job.Version = Version;
                     job.Runs++;
                 }
             }
             if (LoseSubmitAnswer()) { context.Abort(); return Results.Empty; }
             return Results.Ok(new { jobId = id, callId = "fc-1" });
         });
-        _app.MapGet("/jobs/{id}", (string id) => Find(id) is { } job ? Results.Json(job.State) : Error(404, "job_not_found"));
+        _app.MapGet("/jobs/{id}", (string id) => Find(id) is { } job ? Reply(job) : Error(404, "job_not_found"));
         _app.MapPost("/jobs/{id}/cancel", (string id) =>
         {
             if (Find(id) is not { } job) return Error(404, "job_not_found");
@@ -146,7 +152,7 @@ public sealed class FakeModal : IAsyncDisposable
                     ["containerSeconds"] = started == null ? 0 : Math.Round(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0 - started.Value, 1),
                 };
             }
-            return Results.Json(job.State);
+            return Reply(job);
         });
         _app.MapGet("/jobs/{id}/outputs/{name}", (string id, string name) =>
         {
@@ -165,6 +171,13 @@ public sealed class FakeModal : IAsyncDisposable
     }
 
     private FakeJob? Find(string id) => Jobs.GetValueOrDefault(id) is { Request: not null, Deleted: false } job ? job : null;
+
+    private static IResult Reply(FakeJob job)
+    {
+        var reply = job.State.DeepClone().AsObject();
+        if (job.Version is var (version, code)) (reply["version"], reply["codeVersion"]) = (version, code);
+        return Results.Json(reply);
+    }
 
     private static IResult Error(int status, string code) =>
         Results.Json(new { detail = new { error = code, message = code } }, statusCode: status);

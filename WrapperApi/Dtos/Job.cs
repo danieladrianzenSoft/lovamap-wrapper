@@ -39,6 +39,8 @@ public class JobDto
     public double? Coverage { get; set; } // null: not available
     public double? Purity { get; set; }   // null: not available
     public string? ComputeDetails { get; set; }
+    public string? BiomatchaVersion { get; set; }
+    public string? BiomatchaCodeVersion { get; set; }
     public List<string>? OutputFiles { get; set; }
     public GpuSeconds? GpuSeconds { get; set; }
 

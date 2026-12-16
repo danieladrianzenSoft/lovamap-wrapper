@@ -47,6 +47,8 @@ public class Job
     public double? Coverage { get; set; }
     public double? Purity { get; set; }
     public string? ComputeDetails { get; set; } // JSON: GPU, code version, memory
+    public string? BiomatchaVersion { get; set; } // e.g. "0.2.0". Null if Modal did not report one
+    public string? BiomatchaCodeVersion { get; set; } // git commit
     public List<string>? OutputFiles { get; set; }
 
     // What is needed to continue a Modal job after a restart

@@ -263,12 +263,20 @@ public class ModalJobRunner(
 
     private async Task<ModalJob> ShowAsync(Run run, ModalJob state, CancellationToken stop)
     {
+        KeepVersion(run.Job, state);
         if (!state.IsFinal)
         {
             run.Job.ModalCheckedAt = DateTime.UtcNow;
             await SaveProgressAsync(run, state.State == "running" ? state.Stage ?? "running" : state.State, stop);
         }
         return state;
+    }
+
+    /// <summary>Set on every answer, so that jobs that fail, are cancelled or get lost have it too. Saved by the caller.</summary>
+    private static void KeepVersion(Job job, ModalJob state)
+    {
+        job.BiomatchaVersion = state.VersionText ?? job.BiomatchaVersion;
+        job.BiomatchaCodeVersion = state.CodeVersionText ?? job.BiomatchaCodeVersion;
     }
 
     /// <summary>The job's state, or null if the BioMATCHA API says that it does not know the job.</summary>
@@ -303,6 +311,7 @@ public class ModalJobRunner(
     private async Task FinishAsync(Run run, ModalJob state, CancellationToken stop)
     {
         var job = run.Job;
+        KeepVersion(job, state);
         await SettleAsync(run, state);
         switch (state.State)
         {
