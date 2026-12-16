@@ -1175,15 +1175,20 @@ namespace WrapperApi.Services
 						["resolution"] = "--resolution"
 					};
 
-					var parsed = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(dbJob.SegmentationParams);
+					// Gong's values are saved as text, BioMATCHA's as numbers
+					var parsed = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, System.Text.Json.JsonElement>>(dbJob.SegmentationParams);
 					if (parsed != null)
 					{
+						// BioMATCHA only has square pixels, so it saves no dy
+						if (dbJob.SegmentationMethod == SegmentationMethod.Biomatcha && parsed.TryGetValue("dx", out var dx))
+							parsed["dy"] = dx;
 						foreach (var kvp in parsed)
 						{
-							if (paramMap.TryGetValue(kvp.Key, out var cliFlag) && !string.IsNullOrWhiteSpace(kvp.Value))
+							var value = kvp.Value.ToString();
+							if (paramMap.TryGetValue(kvp.Key, out var cliFlag) && !string.IsNullOrWhiteSpace(value))
 							{
 								entrypointArgs.Add(cliFlag);
-								entrypointArgs.Add(Quote(kvp.Value));
+								entrypointArgs.Add(Quote(value));
 							}
 						}
 					}
@@ -1264,6 +1269,33 @@ namespace WrapperApi.Services
 			var hostOutputDir = Environment.GetEnvironmentVariable("HOST_OUTPUT_DIR") ?? _outputDir;
 			var result = await RunPreviewGenerationAsync(dbJob, hostInputDir, hostOutputDir);
 			return (result.Succeeded, result.ErrorMessage);
+		}
+
+		/// <summary>
+		/// Make the input slices of a BioMATCHA job with Gong's image, so that users see them while the
+		/// job waits for a GPU. The job can do without them: only a cancellation throws.
+		/// </summary>
+		public async Task TryMakeInputPreviewsAsync(Job job, TimeSpan timeout, CancellationToken cancel)
+		{
+			try
+			{
+				// Created here and not by the container, which may run as another user: the results are saved here later
+				var directory = Path.Combine(_outputDir, Path.GetFileNameWithoutExtension(job.FileName));
+				foreach (var folder in new[] { directory, Path.Combine(directory, "previews") })
+				{
+					Directory.CreateDirectory(folder);
+					AllowContainersToWrite(folder);
+				}
+				var (succeeded, error) = await RunPreviewGenerationForBackfillAsync(job).WaitAsync(timeout, cancel);
+				if (!succeeded) Console.WriteLine($"[PREVIEW] No input previews for job {job.Id}: {error}");
+			}
+			catch (Exception ex)
+			{
+				if (_runningContainers.TryGetValue(job.Id, out var container))
+					await RunDockerCommandAsync("docker", $"kill {container}", timeoutMs: 5000);
+				cancel.ThrowIfCancellationRequested();
+				Console.WriteLine($"[PREVIEW] No input previews for job {job.Id}: {ex.Message}");
+			}
 		}
 
 		/// <summary>

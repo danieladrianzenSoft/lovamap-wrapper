@@ -1248,7 +1248,7 @@ app.MapPost("/admin/jobs/{jobId}/generate-previews", async (string jobId, DataCo
         return Results.BadRequest("Previews can only be generated for particle segmentation jobs.");
 
     if (job.SegmentationMethod == SegmentationMethod.Biomatcha)
-        return Results.BadRequest("Previews are not supported for BioMATCHA jobs yet.");
+        return Results.BadRequest("BioMATCHA jobs make their previews themselves. They cannot be added later.");
 
     if (job.Status != JobStatus.Completed)
         return Results.BadRequest($"Job must be completed (current status: {job.Status}).");

@@ -28,6 +28,14 @@ public class ModalJobRunner(
     private static readonly TimeSpan MaxResubmitAge = TimeSpan.FromHours(24);
     /// <summary>A submission without an answer can still arrive for this long. Modal ends requests after 150 s.</summary>
     private static readonly TimeSpan SubmissionInTransit = TimeSpan.FromMinutes(5);
+    /// <summary>Making input previews takes seconds. The upload waits for it, so do not wait for long.</summary>
+    private static readonly TimeSpan PreviewTimeout = TimeSpan.FromMinutes(2);
+    /// <summary>Same names as Gong's. They go to the folder that GET /jobs/{jobId}/previews reads.</summary>
+    private static readonly HashSet<string> PreviewFiles =
+    [
+        "input_slice_25.png", "input_slice_50.png", "input_slice_75.png",
+        "segmented_slice_25.png", "segmented_slice_50.png", "segmented_slice_75.png", "preview_info.json",
+    ];
 
     private sealed record Retry(DateTime Since, int Failures, DateTime NextAttempt);
 
@@ -196,6 +204,10 @@ public class ModalJobRunner(
                 if (await CancelWasRequestedAsync(run, stop)) throw new OperationCanceledException();
                 if (job.ModalSubmitAttemptedAt == null && !await FitsQuotaAsync(run)) return null;
 
+                // Before the status changes, because the gateway looks for them once, when the job starts running
+                if (job.StartedAt == null)
+                    await jobService.TryMakeInputPreviewsAsync(job, PreviewTimeout, cancelUpload.Token);
+
                 job.Status = JobStatus.Running;
                 job.StartedAt ??= DateTime.UtcNow;
                 await SaveProgressAsync(run, "uploading", stop);
@@ -326,11 +338,18 @@ public class ModalJobRunner(
         var directory = folders.Output(job);
         Directory.CreateDirectory(directory);
         JobService.AllowContainersToWrite(directory); // the mesh job saves its result here
+        var previews = files.Where(f => PreviewFiles.Contains(f.Name)).ToList();
+        if (previews.Count > 0) Directory.CreateDirectory(Path.Combine(directory, "previews"));
         foreach (var file in files)
         {
-            var path = Path.Combine(directory, file.Name);
+            var path = previews.Contains(file)
+                ? Path.Combine(directory, "previews", file.Name) : Path.Combine(directory, file.Name);
             if (File.Exists(path) && await Sha256Async(path, stop) == file.Sha256) continue; // from before a restart
             try { await run.Modal.DownloadAsync(run.Id, file, path, stop); }
+            catch (ModalRefused ex) when (ex.Code == "output_not_found" && previews.Contains(file))
+            {
+                logger.LogWarning("BioMATCHA job {Id}: the preview {Name} is missing on Modal.", job.Id, file.Name);
+            }
             catch (ModalRefused ex) when (ex.Code is "job_not_found" or "output_not_found")
             {
                 await FlagAsync(run, "The job succeeded, but its results were deleted before they were downloaded.");
@@ -347,7 +366,7 @@ public class ModalJobRunner(
             await FailAsync(run, "[OUTPUT] The result has no labels file.");
             return;
         }
-        job.OutputFiles = files.Select(f => f.Name).Order(StringComparer.Ordinal).ToList();
+        job.OutputFiles = files.Except(previews).Select(f => f.Name).Order(StringComparer.Ordinal).ToList();
         job.ResultPath = Path.Combine(directory, main);
         job.JobUploadSucceeded = true; // results are fetched by the caller, as for ParticleSegmentation
         job.ErrorMessage = null;
