@@ -228,7 +228,7 @@ for Gong. If both are sent and do not match, the job is refused. Gong's other fi
 [API reference](../documentation/api-reference.md).
 
 Both methods make a particle mesh when they finish (`{jobId}-mesh-gen`), and their result can be the `sourceJobId` of a
-LOVAMAP job. BioMATCHA jobs have no preview images yet.
+LOVAMAP job. Both have preview images at `/jobs/{jobId}/previews`, see [Preview images](#preview-images) for BioMATCHA.
 
 Files are written to disk as they arrive.
 
@@ -246,6 +246,7 @@ Files are written to disk as they arrive.
 | `fluorescentLabel` | no | `1` | `1`: bright objects, `0`: dark objects |
 | `minimumVolumePercent` | no | `2` for microgels | Removes objects smaller than this percentage of a sphere with the given diameter. `2` means 2%. Nuclei and cells use a fixed minimum volume unless this is given. |
 | `exportLovamapJson` | no | server setting | Also write a LOVAMAP input file |
+| `resolution` | no | `normal` | Voxel count of the LOVAMAP file: `normal` (about 50 million) or `high` (about 200 million). Does not change the segmentation itself. |
 | `compute` | no | server setting | `auto`, `local` or `modal` |
 | `endUserId` | no | | User to count cloud GPU time for. Only accepted from clients that an admin has marked with `PUT /admin/clients/{clientId}/can-act-for-users` and `{ "allowed": true }`. Without it, the client's own shared quota is used. |
 
@@ -276,6 +277,16 @@ is the labels image. No mesh is made, and using such a job as a source gives 400
 |--------|----------|------|-------------|
 | `GET` | `/jobs/{jobId}/outputs` | Owner or Admin | List the result files |
 | `GET` | `/jobs/{jobId}/outputs/{name}` | Owner or Admin | Download one result file |
+
+### Preview images
+
+Before the upload, while the job is still `Pending`, Gong's image (`PARTICLE_SEGMENTATION_IMAGE`) makes the input slices
+with `--preview-only`, so that users see them while the job waits for a GPU. If that fails or takes over 2 minutes, the
+job continues without them.
+
+When the job finishes, the preview files in its results (`input_slice_*.png`, `segmented_slice_*.png`, `preview_info.json`)
+are saved in the `previews` folder and replace the early ones. They are not listed in `outputFiles`. If BioMATCHA could
+not make them, the early ones stay.
 
 **Cancelling:** `POST /jobs/{jobId}/cancel` answers 202 with status `Cancelling`. Keep polling: the job becomes
 `Stopped`, or `Completed` if it had just finished. `cleanupFiles` has no effect. An unfinished job cannot be

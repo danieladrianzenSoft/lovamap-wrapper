@@ -18,7 +18,7 @@ public class BiomatchaParams
         "jobId", "jobType", "segmentationMethod", "compute", "endUserId",
         "uploadUrl", "uploadToken", // sent by the gateway with every job, not used for segmentation
         "objectName", "diameterUm", "dx", "dy", "dz",
-        "fluorescentLabel", "minimumVolumePercent", "exportLovamapJson",
+        "fluorescentLabel", "minimumVolumePercent", "exportLovamapJson", "resolution",
     };
 
     /// <summary>Allows for rounding when dx and dy come from image metadata.</summary>
@@ -34,6 +34,8 @@ public class BiomatchaParams
     /// <summary>Null for nuclei and cells, which then use BioMATCHA's fixed minimum volume.</summary>
     public required double? MinimumVolumePercent { get; init; }
     public required bool ExportLovamapJson { get; init; }
+    /// <summary>Voxel count of the LOVAMAP file, as for Gong. Null if not given: BioMATCHA then uses normal.</summary>
+    public required string? Resolution { get; init; }
 
     public static BiomatchaParams Parse(IReadOnlyDictionary<string, string> fields, bool exportLovamapJsonDefault)
     {
@@ -76,6 +78,13 @@ public class BiomatchaParams
                 "false" or "0" => false,
                 _ => throw new InvalidBiomatchaInput("exportLovamapJson must be true or false."),
             },
+            Resolution = Text(fields, "resolution") switch
+            {
+                null => null,
+                "normal" => "normal",
+                "high" => "high",
+                _ => throw new InvalidBiomatchaInput("resolution must be normal or high."),
+            },
         };
     }
 
@@ -92,6 +101,7 @@ public class BiomatchaParams
             ["exportLovamapJson"] = ExportLovamapJson,
         };
         if (MinimumVolumePercent is double percent) json["minimumVolumePercent"] = percent;
+        if (Resolution != null) json["resolution"] = Resolution;
         return json;
     }
 

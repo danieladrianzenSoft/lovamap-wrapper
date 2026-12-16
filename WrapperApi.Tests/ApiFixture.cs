@@ -190,7 +190,10 @@ public sealed class ApiFixture : IAsyncLifetime
         if (_api != null) await _api.DisposeAsync();
         if (_postgres != null)
         {
-            _postgres.Kill();
+            // SIGINT makes Postgres stop cleanly. Killing it leaves a shared memory segment behind each time,
+            // and macOS only has room for 32: after that, no Postgres starts until the next reboot.
+            using (var interrupt = Run("kill", ["-INT", $"{_postgres.Id}"])) await interrupt.WaitForExitAsync();
+            if (!_postgres.WaitForExit(TimeSpan.FromSeconds(10))) _postgres.Kill();
             await _postgres.WaitForExitAsync();
             _postgres.Dispose();
         }

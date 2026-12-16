@@ -27,6 +27,8 @@ public sealed class FakeModal : IAsyncDisposable
         public readonly Dictionary<string, byte[]> Files = [];
         public volatile int Runs; // how often the GPU function was started
         public volatile bool Deleted;
+        public bool Previews; // make preview images too, as newer versions do
+        public string? MissingFile; // listed in the result, but not there
 
         public void Running(double secondsAgo = 100) => State = new()
         {
@@ -48,6 +50,13 @@ public sealed class FakeModal : IAsyncDisposable
             if (objects > 0 && Request["params"]!["exportLovamapJson"]!.GetValue<bool>())
                 Files[$"{name}_lovamap.json"] = Encoding.UTF8.GetBytes("""[{"bead_count":3}]""");
             Files[$"{name}_settings_summary.json"] = "{}"u8.ToArray(); // the newest .json is not the result
+            if (Previews)
+            {
+                foreach (var depth in new[] { 25, 50, 75 })
+                    foreach (var kind in new[] { "input", "segmented" })
+                        Files[$"{kind}_slice_{depth}.png"] = Encoding.UTF8.GetBytes($"{kind} {depth}");
+                Files["preview_info.json"] = """{"segmented_slices":[]}"""u8.ToArray();
+            }
             State = new()
             {
                 ["state"] = "succeeded", ["objectCount"] = objects, ["containerSeconds"] = 321.5,
@@ -141,7 +150,7 @@ public sealed class FakeModal : IAsyncDisposable
         });
         _app.MapGet("/jobs/{id}/outputs/{name}", (string id, string name) =>
         {
-            if (Find(id)?.Files.GetValueOrDefault(name) is not { } bytes) return Error(404, "output_not_found");
+            if (Find(id) is not { } job || job.MissingFile == name || job.Files.GetValueOrDefault(name) is not { } bytes) return Error(404, "output_not_found");
             return Results.Bytes(DamageDownload() ? bytes[..^1] : bytes);
         });
         _app.MapDelete("/jobs/{id}", (string id) =>

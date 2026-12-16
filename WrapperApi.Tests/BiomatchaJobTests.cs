@@ -615,6 +615,129 @@ public class BiomatchaJobTests(ApiFixture api) : IAsyncLifetime
             usage.GetProperty("remainingSeconds").GetInt32()));
     }
 
+    /// <summary>
+    /// A `docker` that makes previews as Gong's image does, once the file "go" exists. Writes its
+    /// arguments to "calls". Fails if core did not create the folder first.
+    /// </summary>
+    private ((string, string)[] Settings, string Folder) FakePreviewDocker()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(api.InputDir)!, $"docker-{Guid.NewGuid():N}")).FullName;
+        var docker = Path.Combine(folder, "docker");
+        File.WriteAllText(docker, $$"""
+            #!/bin/sh
+            echo "$*" >> '{{folder}}/calls'
+            case "$*" in *--preview-only*) ;; *) exit 1 ;; esac
+            while [ $# -gt 0 ]; do [ "$1" = --filename ] && file="$2"; shift; done
+            for i in $(seq 200); do [ -e '{{folder}}/go' ] && break; sleep 0.1; done
+            cd '{{api.OutputDir}}'/"${file%.*}/previews" || exit 1
+            for depth in 25 50 75; do echo early > input_slice_$depth.png; done
+            echo '{"slices":[]}' > preview_info.json
+            """);
+        File.SetUnixFileMode(docker, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        return ([("PARTICLE_SEGMENTATION_IMAGE", "test/gong:1"),
+            ("PATH", $"{folder}:{Environment.GetEnvironmentVariable("PATH")}")], folder);
+    }
+
+    private static Task UntilCalledAsync(string folder, string text) => UntilAsync(() =>
+    {
+        var calls = Path.Combine(folder, "calls");
+        return Task.FromResult(File.Exists(calls) && File.ReadAllText(calls).Contains(text));
+    }, $"docker {text}");
+
+    private static async Task<string[]> PreviewsAsync(HttpClient http, Job job)
+    {
+        var response = await http.GetAsync($"/jobs/{job.JobId}/previews");
+        if (response.StatusCode == HttpStatusCode.NotFound) return [];
+        return (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("files").EnumerateArray()
+            .Select(f => f.GetString()!).ToArray();
+    }
+
+    [Fact]
+    public async Task Input_previews_are_there_when_the_job_starts_and_the_results_replace_them()
+    {
+        var (settings, folder) = FakePreviewDocker();
+        var (http, _) = await api.UserAsync(on: await StartAsync(settings));
+        var job = await SubmitAsync(http, ("resolution", "high"));
+
+        await UntilCalledAsync(folder, "--preview-only");
+        await Task.Delay(300);
+        Assert.Equal(JobStatus.Pending, (await api.FindJobAsync(job.Id))!.Status);
+        Assert.Equal(0, _modal.Count("PUT"));
+        var call = File.ReadAllText(Path.Combine(folder, "calls"));
+        foreach (var argument in new[] { "--dx 0.31", "--dy 0.31", "--dz 2", "--resolution high" }) Assert.Contains(argument, call);
+
+        File.WriteAllText(Path.Combine(folder, "go"), "");
+        await UntilAsync(job, JobStatus.Running);
+        Assert.Equal("input_slice_25.png input_slice_50.png input_slice_75.png preview_info.json",
+            string.Join(' ', await PreviewsAsync(http, job)));
+
+        var fake = await OnModalAsync(job);
+        Assert.Equal("high", fake.Request!["params"]!["resolution"]!.GetValue<string>());
+        fake.Previews = true;
+        fake.Succeed();
+        var done = await UntilAsync(job, JobStatus.Completed);
+
+        Assert.Equal(7, (await PreviewsAsync(http, job)).Length);
+        foreach (var name in await PreviewsAsync(http, job))
+            Assert.Equal(fake.Files[name], await http.GetByteArrayAsync($"/jobs/{job.JobId}/previews/{name}"));
+        Assert.Equal("image/png", (await http.GetAsync($"/jobs/{job.JobId}/previews/segmented_slice_50.png")).Content.Headers.ContentType!.MediaType);
+        // They have their own endpoint, and are not next to the results
+        Assert.Equal(4, done.OutputFiles!.Count);
+        Assert.Equal(4, Directory.GetFiles(Path.GetDirectoryName(done.ResultPath)!).Length);
+        Assert.Single(File.ReadAllLines(Path.Combine(folder, "calls")), c => c.Contains("--preview-only"));
+    }
+
+    [Fact]
+    public async Task A_job_completes_without_previews()
+    {
+        // The image is set, but the container fails
+        var (http, _) = await api.UserAsync(on: await StartAsync(("PARTICLE_SEGMENTATION_IMAGE", "test/gong:1")));
+        var job = await SubmitAsync(http);
+        var fake = await OnModalAsync(job);
+        Assert.Empty(await PreviewsAsync(http, job));
+        fake.Previews = true;
+        fake.MissingFile = "segmented_slice_50.png";
+        fake.Succeed();
+
+        await UntilAsync(job, JobStatus.Completed);
+
+        Assert.Equal(6, (await PreviewsAsync(http, job)).Length);
+        Assert.False((await UsageAsync(job)).NeedsReview);
+    }
+
+    [Fact]
+    public async Task Cancelling_while_previews_are_made_stops_the_container_and_uploads_nothing()
+    {
+        var (settings, folder) = FakePreviewDocker();
+        var (http, _) = await api.UserAsync(on: await StartAsync(settings));
+        var job = await SubmitAsync(http);
+        await UntilCalledAsync(folder, "--preview-only");
+
+        Assert.Equal(HttpStatusCode.Accepted, (await http.PostAsync($"/jobs/{job.JobId}/cancel", null)).StatusCode);
+
+        await UntilAsync(job, JobStatus.Stopped);
+        await UntilCalledAsync(folder, "kill particle-seg-preview-");
+        Assert.Equal(0, _modal.Count("PUT") + _modal.Count("POST"));
+        Assert.Equal(0, (await UsageAsync(job)).CountedSeconds);
+    }
+
+    [Fact]
+    public async Task Gong_previews_still_get_the_settings_of_the_job()
+    {
+        var (settings, folder) = FakePreviewDocker();
+        File.WriteAllText(Path.Combine(folder, "go"), "");
+        var (http, _) = await api.UserAsync(on: await StartAsync(settings));
+        var form = new MultipartFormDataContent { { new ByteArrayContent(TestTiff.Create()), "file", "a.tif" } };
+        foreach (var (key, value) in new[] { ("jobId", $"g-{Guid.NewGuid():N}"), ("jobType", "ParticleSegmentation"),
+            ("diameterUm", "37.2"), ("dz", "2.0"), ("resolution", "high") }) form.Add(new StringContent(value), key);
+        Assert.Equal(HttpStatusCode.Created, (await http.PostAsync("/jobs", form)).StatusCode);
+
+        await UntilCalledAsync(folder, "--preview-only");
+        var call = File.ReadLines(Path.Combine(folder, "calls")).First(c => c.Contains("--preview-only"));
+        foreach (var argument in new[] { "--radius-um 18.6", "--dz 2.0", "--resolution high" }) Assert.Contains(argument, call);
+        Assert.DoesNotContain("--dy", call);
+    }
+
     [Fact]
     public async Task A_mesh_is_made_from_the_LOVAMAP_file_and_not_from_the_settings()
     {

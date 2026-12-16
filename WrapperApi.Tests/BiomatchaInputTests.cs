@@ -25,6 +25,12 @@ public class BiomatchaInputTests
     }
 
     [Theory]
+    [InlineData("normal")]
+    [InlineData("high")]
+    public void Resolution_is_passed_on(string resolution) =>
+        Assert.Equal(resolution, Parse(("resolution", resolution)).ToJson()["resolution"]!.GetValue<string>());
+
+    [Theory]
     [InlineData("nucleus")]
     [InlineData("cell")]
     public void Nuclei_and_cells_keep_their_fixed_minimum_volume(string objectName)
@@ -52,6 +58,7 @@ public class BiomatchaInputTests
     [InlineData("minimumVolumePercent", "100")]
     [InlineData("minimumVolumePercent", "-1")]
     [InlineData("exportLovamapJson", "maybe")]
+    [InlineData("resolution", "low")]
     [InlineData("minimumVolumePercnt", "5")]
     public void Invalid_values_are_refused_and_named(string field, string? value)
     {
