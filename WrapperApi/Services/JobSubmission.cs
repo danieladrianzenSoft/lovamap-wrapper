@@ -40,6 +40,8 @@ public class JobSubmission(
             if (jobType != JobType.ParticleSegmentation)
                 return Invalid("segmentationMethod is only for jobs with jobType ParticleSegmentation.");
         }
+        if (jobType != JobType.MonolayerAnalysis && GongParams.Text(form, "method") != null)
+            return Invalid("method is only for jobs with jobType MonolayerAnalysis.");
 
         return method == SegmentationMethod.Biomatcha
             ? await biomatcha.SubmitAsync(upload, jobId, caller)

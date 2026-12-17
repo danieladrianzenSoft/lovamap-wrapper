@@ -59,6 +59,8 @@ public class Job
     [JsonIgnore] public DateTime? ModalClosedAt { get; set; } // finished and deleted on Modal: nothing left to do
     [JsonIgnore] public DateTime? CancelRequestedAt { get; set; }
 
+    /// <summary>"cellpose" or "circles" for monolayer jobs, otherwise null. Read from SegmentationParams, so it has no column.</summary>
+    [NotMapped] public string? Method => Services.MonolayerParams.MethodOf(JobType, SegmentationParams);
     [NotMapped] public GpuSeconds? GpuSeconds { get; set; } // filled in for responses, from ComputeUsage
 
 }
@@ -72,7 +74,7 @@ public enum JobType
     Lovamap = 1,
     MeshProcessing = 2,
     ParticleSegmentation = 3,
-    MonolayerAnalysis = 4, // particle diameters and void area fraction in a 2D image
+    MonolayerAnalysis = 4, // particle diameters in a 2D image
 }
 
 public static class SegmentationMethod

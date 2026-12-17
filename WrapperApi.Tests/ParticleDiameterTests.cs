@@ -96,7 +96,7 @@ public class ParticleDiameterTests(ApiFixture api)
             j.ResultPath = path;
         });
 
-        Assert.Equal($$"""{"jobId":"{{job.JobId}}","source":"{{source}}","diameterDefinition":"equivalentSphere","unit":"um","particleCount":2""" +
+        Assert.Equal($$"""{"jobId":"{{job.JobId}}","source":"{{source}}","method":null,"diameterDefinition":"equivalentSphere","unit":"um","particleCount":2""" +
             ""","touchingEdgeCount":1,"edgeExcludedCount":0,"particles":[{"diameter":3.06,"touchesEdge":false},{"diameter":3.06,"touchesEdge":true}]}""",
             await http.GetStringAsync($"/jobs/{job.JobId}/particle-diameters"));
     }
@@ -110,9 +110,30 @@ public class ParticleDiameterTests(ApiFixture api)
         var (http, user) = await api.UserAsync();
         var job = await AddAsync(user, Monolayer.Replace("tif_metadata", pixelSize), j => j.JobType = JobType.MonolayerAnalysis);
 
-        Assert.Equal($$"""{"jobId":"{{job.JobId}}","source":"monolayer","diameterDefinition":"equivalentCircle","unit":"{{unit}}","particleCount":2""" +
+        Assert.Equal($$"""{"jobId":"{{job.JobId}}","source":"monolayer","method":"cellpose","diameterDefinition":"equivalentCircle","unit":"{{unit}}","particleCount":2""" +
             ""","touchingEdgeCount":0,"edgeExcludedCount":31,"particles":[{"diameter":45.2,"touchesEdge":false},{"diameter":43.8,"touchesEdge":false}]}""",
             await http.GetStringAsync($"/jobs/{job.JobId}/particle-diameters"));
+    }
+
+    [Theory]
+    [InlineData("cellpose", "equivalentCircle")]
+    [InlineData("circles", "fittedCircle")]
+    public async Task The_method_that_ran_decides_what_a_monolayer_diameter_is(string method, string definition)
+    {
+        var (http, user) = await api.UserAsync();
+        var results = Monolayer.Replace("{", $$"""{"void_area_fraction":null,"parameters_used":{"method":"{{method}}"},""");
+        var job = await AddAsync(user, results, j => j.JobType = JobType.MonolayerAnalysis); // the job itself has no method
+        // Saved by an older version, without the method
+        var folder = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(job.ResultPath)!, "analysis")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(folder, "particle_diameters_v1.json"),
+            $$"""{"jobId":"{{job.JobId}}","source":"monolayer","diameterDefinition":"equivalentCircle","unit":"um","particleCount":0,"touchingEdgeCount":0,"edgeExcludedCount":0,"particles":[]}""");
+
+        foreach (var _ in new[] { "calculated", "saved" })
+        {
+            var body = await http.GetFromJsonAsync<JsonElement>($"/jobs/{job.JobId}/particle-diameters");
+            Assert.Equal((method, definition, 2), (body.GetProperty("method").GetString(),
+                body.GetProperty("diameterDefinition").GetString(), body.GetProperty("particleCount").GetInt32()));
+        }
     }
 
     [Fact]

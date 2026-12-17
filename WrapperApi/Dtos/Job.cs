@@ -28,6 +28,7 @@ public class JobDto
     public bool? ClusterExteriorPores { get; set; } // null: not requested, LOVAMAP uses its own default (on)
     public string? SegmentationMethod { get; set; } // "gong" or "biomatcha"
     public string? SegmentationParams { get; set; }
+    public string? Method => WrapperApi.Services.MonolayerParams.MethodOf(JobType, SegmentationParams); // monolayer jobs only
     public string? SourceJobId { get; set; }
 
     // BioMATCHA jobs only, except ObjectCount and Warnings, see Job

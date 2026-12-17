@@ -45,10 +45,10 @@ public class MonolayerJobTests(ApiFixture api) : IAsyncLifetime
         return (await api.UserAsync(on: server)).Http;
     }
 
-    private static string Succeed(int count = 2, string warnings = "") => $$"""
+    private static string Succeed(int count = 2, string warnings = "", string voidArea = "0.3127") => $$"""
         mkdir -p "$out/previews"
-        echo '{"particle_count":{{count}},"diameters_um":[45.2,43.8],"void_area_fraction":0.3127,"warnings":[{{warnings}}]}' > "$out/results.json"
-        for name in input binary_mask segmented diameter_distribution; do echo $name > "$out/previews/$name.png"; done
+        echo '{"particle_count":{{count}},"diameters_um":[45.2,43.8],"void_area_fraction":{{voidArea}},"warnings":[{{warnings}}]}' > "$out/results.json"
+        for name in input binary_mask segmented outlines diameter_distribution; do echo $name > "$out/previews/$name.png"; done
         """;
 
     private string[] Calls => File.Exists(Path.Combine(_folder, "calls")) ? File.ReadAllLines(Path.Combine(_folder, "calls")) : [];
@@ -127,11 +127,59 @@ public class MonolayerJobTests(ApiFixture api) : IAsyncLifetime
         Assert.Equal(0.3127, results.GetProperty("void_area_fraction").GetDouble());
         Assert.Equal(2, results.GetProperty("diameters_um").GetArrayLength());
         var previews = await http.GetFromJsonAsync<JsonElement>($"/jobs/{job.JobId}/previews");
-        Assert.Equal(["binary_mask.png", "diameter_distribution.png", "input.png", "segmented.png"],
+        Assert.Equal(["binary_mask.png", "diameter_distribution.png", "input.png", "outlines.png", "segmented.png"],
             previews.GetProperty("files").EnumerateArray().Select(f => f.GetString()!));
-        var image = await http.GetAsync($"/jobs/{job.JobId}/previews/segmented.png");
+        var image = await http.GetAsync($"/jobs/{job.JobId}/previews/outlines.png");
         Assert.Equal("image/png", image.Content.Headers.ContentType!.MediaType);
-        Assert.Equal("segmented\n", await image.Content.ReadAsStringAsync());
+        Assert.Equal("outlines\n", await image.Content.ReadAsStringAsync());
+    }
+
+    [Theory]
+    [InlineData(null, "cellpose", "")]
+    [InlineData("  ", "cellpose", "")]
+    [InlineData("cellpose", "cellpose", " --method cellpose")]
+    [InlineData(" Circles ", "circles", " --method circles")]
+    public async Task The_method_is_passed_on_and_shown(string? sent, string shown, string arguments)
+    {
+        var http = await StartAsync(Succeed(voidArea: shown == "circles" ? "null" : "0.3127"));
+        (string, string)[] method = sent == null ? [] : [("method", sent)];
+        var response = await PostAsync(http, "a.tif", [("diameterUm", "100"), .. method]);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var created = await response.Content.ReadFromJsonAsync<JsonElement>();
+        var job = (await api.FindJobAsync(created.GetProperty("id").GetInt32()))!;
+
+        var done = await UntilAsync(job, j => j.Status == JobStatus.Completed);
+
+        Assert.EndsWith($" test/monolayer:0.1.0 --filename {job.FileName} --expected-diameter-um 100{arguments}", Assert.Single(Calls));
+        Assert.Equal((2, 0, null), (done.ObjectCount, done.RetryCount, done.SegmentationMethod));
+        var results = await http.GetFromJsonAsync<JsonElement>($"/jobs/{job.JobId}/raw-results");
+        Assert.Equal(shown == "circles" ? JsonValueKind.Null : JsonValueKind.Number, results.GetProperty("void_area_fraction").ValueKind);
+
+        var listed = (await http.GetFromJsonAsync<JsonElement>("/jobs?limit=100")).GetProperty("items").EnumerateArray()
+            .Single(j => j.GetProperty("id").GetInt32() == job.Id);
+        foreach (var answer in new[] { created, listed, await http.GetFromJsonAsync<JsonElement>($"/jobs/{job.Id}"),
+            await http.GetFromJsonAsync<JsonElement>($"/jobs/by-jobid/{job.JobId}") })
+            Assert.Equal(shown, answer.GetProperty("method").GetString());
+    }
+
+    [Fact]
+    public async Task The_method_is_only_for_monolayer_jobs()
+    {
+        var (http, _) = await api.UserAsync();
+        foreach (var value in new[] { "watershed", "hough", "circles --no-watershed", "cellpose,circles" })
+        {
+            var refused = JsonDocument.Parse(await RefusedAsync(http, "a.tif", ("method", value))).RootElement;
+            Assert.Equal(("invalid_parameters", "method must be one of: cellpose, circles."),
+                (refused.GetProperty("error").GetString(), refused.GetProperty("message").GetString()));
+        }
+        foreach (var type in new[] { "Lovamap", "MeshProcessing", "ParticleSegmentation" })
+            Assert.Contains("method is only for jobs with jobType MonolayerAnalysis",
+                await RefusedAsync(http, "a.json", ("jobType", type), ("method", "cellpose")));
+        Assert.Contains("method is only for jobs with jobType MonolayerAnalysis", await RefusedAsync(http, "a.tif",
+            ("jobType", "ParticleSegmentation"), ("segmentationMethod", "biomatcha"), ("method", "cellpose")));
+
+        var other = await api.AddJobAsync(j => j.JobType = JobType.ParticleSegmentation);
+        Assert.Equal(JsonValueKind.Null, (await http.GetFromJsonAsync<JsonElement>($"/jobs/{other.Id}")).GetProperty("method").ValueKind);
     }
 
     [Fact]

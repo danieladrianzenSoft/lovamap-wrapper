@@ -1195,6 +1195,8 @@ namespace WrapperApi.Services
 					entrypointArgs.AddRange(new[] { "--expected-diameter-um", Quote(diameter) });
 				if (parameters.TryGetValue("pixelSizeUm", out var pixelSize))
 					entrypointArgs.AddRange(new[] { "--pixel-size-um", Quote(pixelSize) });
+				if (parameters.TryGetValue("method", out var method))
+					entrypointArgs.AddRange(new[] { "--method", Quote(method) });
 			}
 
 			var dockerArgs =

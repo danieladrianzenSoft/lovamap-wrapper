@@ -12,15 +12,18 @@ public record ParticleDiameter(double Diameter, bool TouchesEdge);
 
 /// <summary>The diameters found by a segmentation or monolayer job, in the same form for both.</summary>
 /// <param name="Source">"gong", "biomatcha" or "monolayer"</param>
-/// <param name="DiameterDefinition">"equivalentSphere" (same volume) or "equivalentCircle" (same area)</param>
+/// <param name="Method">How a monolayer was measured: "cellpose" or "circles". Null for a segmentation</param>
+/// <param name="DiameterDefinition">
+/// "equivalentSphere" (same volume), "equivalentCircle" (same area) or "fittedCircle" (a circle fitted to the outline)
+/// </param>
 /// <param name="Unit">"um", or "px" if the pixel size of a monolayer image was unknown</param>
 /// <param name="TouchingEdgeCount">Particles in the list that touch the edge</param>
 /// <param name="EdgeExcludedCount">Cut-off particles that the analysis left out, so they are not in the list</param>
-public record ParticleDiameters(string JobId, string Source, string DiameterDefinition, string Unit,
+public record ParticleDiameters(string JobId, string Source, string? Method, string DiameterDefinition, string Unit,
     int ParticleCount, int TouchingEdgeCount, int EdgeExcludedCount, IReadOnlyList<ParticleDiameter> Particles)
 {
-    // In a subfolder: mesh generation may read any .json next to the result. Change the name if the calculation changes.
-    private const string SavedFile = "analysis/particle_diameters_v1.json";
+    // In a subfolder: mesh generation may read any .json next to the result. Change the name if the calculation or the fields change.
+    private const string SavedFile = "analysis/particle_diameters_v2.json";
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     // Voxel files can be over 100 MB, so only one is read at a time
     private static readonly SemaphoreSlim OneAtATime = new(1);
@@ -72,7 +75,7 @@ public record ParticleDiameters(string JobId, string Source, string DiameterDefi
     }
 
     private static ParticleDiameters From(Job job, List<ParticleDiameter> particles) =>
-        new(job.JobId!, job.SegmentationMethod ?? SegmentationMethod.Gong, "equivalentSphere", "um", // older jobs have no method: all Gong
+        new(job.JobId!, job.SegmentationMethod ?? SegmentationMethod.Gong, null, "equivalentSphere", "um", // older jobs have no method: all Gong
             particles.Count, particles.Count(p => p.TouchesEdge), 0, particles);
 
     private static ParticleDiameters FromMonolayer(Job job, JsonElement results)
@@ -81,7 +84,11 @@ public record ParticleDiameters(string JobId, string Source, string DiameterDefi
             .Select(d => new ParticleDiameter(d.GetDouble(), false)).ToList();
         // Without a pixel size the container counts in pixels, although its fields are named "um"
         var unit = results.GetProperty("pixel_size_source").GetString() == "default" ? "px" : "um";
-        return new(job.JobId!, "monolayer", "equivalentCircle", unit,
+        // What actually ran, according to the container
+        var method = results.TryGetProperty("parameters_used", out var used) && used.TryGetProperty("method", out var name)
+            ? name.GetString() : MonolayerParams.Cellpose;
+        var definition = method == MonolayerParams.Circles ? "fittedCircle" : "equivalentCircle";
+        return new(job.JobId!, "monolayer", method, definition, unit,
             particles.Count, 0, results.GetProperty("edge_particles_excluded").GetInt32(), particles);
     }
 

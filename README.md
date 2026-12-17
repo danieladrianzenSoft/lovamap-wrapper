@@ -48,7 +48,7 @@ The background service checks for `Stopped` status at dequeue time, so even if a
 | Lovamap | `1` | Core LOVAMAP computation |
 | MeshProcessing | `2` | Mesh unite or mesh generation |
 | ParticleSegmentation | `3` | Segmentation of an image. `segmentationMethod` is `gong` (default, in a local container) or `biomatcha` (Cellpose on a cloud GPU), see [Segmentation Jobs](#segmentation-jobs). |
-| MonolayerAnalysis | `4` | Particle diameters and void area fraction in a 2D image, see [Monolayer Analysis Jobs](#monolayer-analysis-jobs). Has no child jobs. |
+| MonolayerAnalysis | `4` | Particle diameters in a 2D image, with Cellpose or circle finding, see [Monolayer Analysis Jobs](#monolayer-analysis-jobs). Has no child jobs. |
 
 **Child job naming convention**: When a parent job spawns child jobs (e.g., mesh processing), the child `JobId` is formed as `{parentJobId}-{suffix}`:
 
@@ -237,7 +237,8 @@ Files are written to disk as they arrive.
 ## Monolayer Analysis Jobs
 
 Send `jobType=MonolayerAnalysis` and one single-channel 2D `.tif` or `.tiff` to `POST /jobs`. Optional: `diameterUm`
-(approximate diameter, recommended) and `pixelSizeUm` (if the file has no calibration).
+(approximate diameter, recommended), `pixelSizeUm` (if the file has no calibration) and `method`: `cellpose` (default) or
+`circles` (circle finding for round particles, needs monolayer-analysis 0.2.0 or newer).
 
 The container (`MONOLAYER_ANALYSIS_IMAGE`) runs on CPU and without a network. It refuses flags that it does not know,
 so do not pass it Gong's. It sends no heartbeats and makes its own previews. The result is `results.json`; see the
