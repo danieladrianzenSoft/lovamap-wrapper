@@ -6,3 +6,4 @@ WrapperApi/db/
 WrapperApi/obj/
 WrapperApi.Tests/bin/
 WrapperApi.Tests/obj/
+.DS_Store

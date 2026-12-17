@@ -48,6 +48,7 @@ The background service checks for `Stopped` status at dequeue time, so even if a
 | Lovamap | `1` | Core LOVAMAP computation |
 | MeshProcessing | `2` | Mesh unite or mesh generation |
 | ParticleSegmentation | `3` | Segmentation of an image. `segmentationMethod` is `gong` (default, in a local container) or `biomatcha` (Cellpose on a cloud GPU), see [Segmentation Jobs](#segmentation-jobs). |
+| MonolayerAnalysis | `4` | Particle diameters and void area fraction in a 2D image, see [Monolayer Analysis Jobs](#monolayer-analysis-jobs). Has no child jobs. |
 
 **Child job naming convention**: When a parent job spawns child jobs (e.g., mesh processing), the child `JobId` is formed as `{parentJobId}-{suffix}`:
 
@@ -107,7 +108,8 @@ This convention is used by the cascade cancel feature to find and stop child job
 | `GET` | `/jobs/{jobId}/logs` | Client or User | Download job logs (stdout, stderr, errors) |
 | `GET` | `/jobs/{jobId}/input-file` | Client or User | Download the original input file |
 | `GET` | `/jobs/{jobId}/mesh` | Anonymous | Download the mesh .glb file for a job |
-| `GET` | `/jobs/{jobId}/previews` | Client or User | List preview images for a particle segmentation job |
+| `GET` | `/jobs/{jobId}/particle-diameters` | Owner or Admin | Diameter of every particle of a segmentation or monolayer job, with a flag for those at the image edge |
+| `GET` | `/jobs/{jobId}/previews` | Client or User | List preview images for a particle segmentation or monolayer job |
 | `GET` | `/jobs/{jobId}/previews/{filename}` | Client or User | Download a specific preview image |
 
 ### Admin
@@ -232,6 +234,25 @@ LOVAMAP job. Both have preview images at `/jobs/{jobId}/previews`, see [Preview 
 
 Files are written to disk as they arrive.
 
+## Monolayer Analysis Jobs
+
+Send `jobType=MonolayerAnalysis` and one single-channel 2D `.tif` or `.tiff` to `POST /jobs`. Optional: `diameterUm`
+(approximate diameter, recommended) and `pixelSizeUm` (if the file has no calibration).
+
+The container (`MONOLAYER_ANALYSIS_IMAGE`) runs on CPU and without a network. It refuses flags that it does not know,
+so do not pass it Gong's. It sends no heartbeats and makes its own previews. The result is `results.json`; see the
+[API reference](../documentation/api-reference.md#monolayer-analysis-jobs).
+
+**Setting it up on a server:**
+
+1. Give the server access to the image, which is private: `docker login ghcr.io` with an account that can read it.
+2. Add `MONOLAYER_ANALYSIS_IMAGE=ghcr.io/seguralab/monolayer-analysis:<version>` to `.env` (read by compose) and to
+   `.env.production` or `.env.preproduction` (read by this API). Do this before deploying: like the other job images, it is
+   pulled by `docker compose up`, which can fail if the variable is not set or the image cannot be pulled.
+3. Run `docker compose up -d --build`, and check `monolayerAnalysis` in `/info`. `docker compose restart` is not enough:
+   it does not read the `.env` files again.
+4. Only then update lovamap-gw.
+
 ## BioMATCHA Jobs
 
 | Field | Required | Default | Description |
@@ -251,6 +272,34 @@ Files are written to disk as they arrive.
 | `endUserId` | no | | User to count cloud GPU time for. Only accepted from clients that an admin has marked with `PUT /admin/clients/{clientId}/can-act-for-users` and `{ "allowed": true }`. Without it, the client's own shared quota is used. |
 
 Errors are `{ "error", "message" }`. Unknown fields are refused, so that a typo is not silently ignored.
+
+### Where jobs run
+
+**For now, every BioMATCHA job runs on Modal.** Running on a local GPU is planned but not built: no GPU counts as
+suitable yet, and `BIOMATCHA_IMAGE` is not used.
+
+This API decides where a job runs, once, when it is submitted. A request can ask for a `compute` value, but only one that
+`BIOMATCHA_COMPUTE_ALLOWED` lists. Without one, `BIOMATCHA_COMPUTE_DEFAULT` applies.
+
+| `compute` | Runs on |
+|-----------|---------|
+| `auto` | The local GPU if it is suitable, otherwise Modal if allowed, otherwise 409 `compute_unavailable` |
+| `local` | The local GPU only. Without a suitable one: 409 `compute_unavailable`. Never moves to Modal. |
+| `modal` | Modal, counted against the [quota](#cloud-gpu-quota) |
+
+"Local" means the machine that runs this API, not the user's own computer. To use the GPU of a PC, LOVAMAP_Core has to run
+on that PC, and clients have to connect to it there.
+
+| Machine | `BIOMATCHA_COMPUTE_DEFAULT` | `BIOMATCHA_COMPUTE_ALLOWED` |
+|---------|-----------------------------|-----------------------------|
+| Production server (no GPU) | `modal` | `modal` |
+| Machine with a suitable NVIDIA GPU, once local runs are built | `auto` | `auto,local,modal`, or `auto,local` to forbid Modal |
+
+Both settings default to `modal`, so a GPU machine does not use its own GPU until they are changed.
+
+Clients, including Claude through the MCP, should leave `compute` out, unless the user does not want their data in the
+cloud: then send `local`. The full plan, with the GPU requirements and the MCP rules, is in the
+[BioMATCHA GPU design doc](https://github.com/seguralab/BioMATCHA/blob/deploy/docs/gpu_compute_design.md).
 
 ### Following a job
 
@@ -335,6 +384,7 @@ the PATH. It does not use your own database, settings or Modal token.
 | `LOVAMAP_ENTRYPOINT` | `/app/entrypoint.sh` | Entrypoint script in the LOVAMAP container |
 | `SEGMENTATION_WORKFLOWS_IMAGE` | — | Docker image for segmentation workflows |
 | `PARTICLE_SEGMENTATION_IMAGE` | — | Docker image for particle segmentation |
+| `MONOLAYER_ANALYSIS_IMAGE` | — | Docker image for monolayer analysis. Without it, those jobs fail. |
 | `PLATFORM` | `linux/amd64` | Docker platform flag |
 | `WRAPPER_API_URL` | `http://localhost:8080` | URL the wrapper API is reachable at (for heartbeats) |
 | `MAX_CONCURRENT_JOBS` | `1` | Docker jobs run at once. Each container may use up to 25 GB of memory. |
