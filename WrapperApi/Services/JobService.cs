@@ -559,10 +559,17 @@ namespace WrapperApi.Services
 			result.ParentJobStringId = parentJob.JobId;
 			result.ParentPreviousStatus = parentJob.Status.ToString();
 
-			// 2. Stop parent container (with kill fallback)
+			// 2. Save the new status before stopping the container. The worker reads it as soon as the container
+			// ends, and would otherwise save the job as completed, or retry it.
+			parentJob.Status = JobStatus.Stopped;
+			parentJob.CompletedAt = DateTime.UtcNow;
+			parentJob.ErrorMessage = "Job cancelled by user";
+			await db.SaveChangesAsync();
+
+			// 3. Stop parent container (with kill fallback)
 			result.ContainerStopped = await StopContainerAsync(jobId);
 
-			// 3. Find active child jobs by JobId prefix convention
+			// 4. Find active child jobs by JobId prefix convention
 			var parentStringId = parentJob.JobId ?? parentJob.Id.ToString();
 			var childPrefix = parentStringId + "-";
 			var activeChildren = await db.Jobs
@@ -572,7 +579,7 @@ namespace WrapperApi.Services
 					&& (j.Status == JobStatus.Pending || j.Status == JobStatus.Running))
 				.ToListAsync();
 
-			// 4. Cancel each child
+			// 5. Cancel each child, in the same order
 			foreach (var child in activeChildren)
 			{
 				var childInfo = new CancelledChildInfo
@@ -582,20 +589,17 @@ namespace WrapperApi.Services
 					PreviousStatus = child.Status.ToString()
 				};
 
-				if (child.Status == JobStatus.Running)
-					childInfo.ContainerStopped = await StopContainerAsync(child.Id);
-
+				var wasRunning = child.Status == JobStatus.Running;
 				child.Status = JobStatus.Stopped;
 				child.CompletedAt = DateTime.UtcNow;
 				child.ErrorMessage = $"Cancelled: parent job {parentStringId} was cancelled";
+				await db.SaveChangesAsync();
+
+				if (wasRunning)
+					childInfo.ContainerStopped = await StopContainerAsync(child.Id);
 
 				result.CancelledChildren.Add(childInfo);
 			}
-
-			// 5. Mark parent as Stopped
-			parentJob.Status = JobStatus.Stopped;
-			parentJob.CompletedAt = DateTime.UtcNow;
-			parentJob.ErrorMessage = "Job cancelled by user";
 
 			// 6. Optional file cleanup (after all containers stopped)
 			if (cleanupFiles)
@@ -610,8 +614,6 @@ namespace WrapperApi.Services
 				}
 			}
 
-			// 7. Single save for all DB changes
-			await db.SaveChangesAsync();
 			Console.WriteLine($"[CANCEL] Job {jobId} ({parentStringId}) marked as Stopped with {activeChildren.Count} children cancelled");
 
 			result.Success = true;
@@ -1199,6 +1201,7 @@ namespace WrapperApi.Services
 				"run --rm --memory 25g " +
 				$"--platform {Quote(platform)} " +
 				$"--name {Quote(containerName)} " +
+				"--stop-signal KILL " + // Python as the main process ignores the default signal, so a cancel took up to 10 s
 				"--network none " +
 				$"{(string.IsNullOrWhiteSpace(runAsUid) ? "" : $"--user {Quote(runAsGid is null or "" ? runAsUid : $"{runAsUid}:{runAsGid}")} ")}" +
 				$"-v {Quote(hostInputDir)}:/app/input " +

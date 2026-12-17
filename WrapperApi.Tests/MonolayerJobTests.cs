@@ -23,7 +23,8 @@ public class MonolayerJobTests(ApiFixture api) : IAsyncLifetime
 
     /// <summary>
     /// Start an API whose `docker` writes its arguments to "calls", one line each, and then runs the given
-    /// shell code. There, $out is the output folder of the job. `docker stop` creates the file "stopped".
+    /// shell code. There, $out is the output folder of the job. `docker stop` creates the file "stopped",
+    /// and like the real one, only returns after the container has ended.
     /// </summary>
     private async Task<HttpClient> StartAsync(string run, params (string, string)[] extra)
     {
@@ -32,7 +33,7 @@ public class MonolayerJobTests(ApiFixture api) : IAsyncLifetime
         File.WriteAllText(docker, $$"""
             #!/bin/sh
             echo "$*" >> '{{_folder}}/calls'
-            if [ "$1" = stop ]; then touch '{{_folder}}/stopped'; exit 0; fi
+            if [ "$1" = stop ]; then touch '{{_folder}}/stopped'; sleep 0.5; exit 0; fi
             while [ $# -gt 0 ]; do [ "$1" = --filename ] && file="$2"; shift; done
             out='{{api.OutputDir}}'/"${file%.*}"
             {{run}}
@@ -114,7 +115,7 @@ public class MonolayerJobTests(ApiFixture api) : IAsyncLifetime
         var name = $"monolayer-job-{job.Id}-";
         var call = Assert.Single(Calls);
         Assert.Contains($"--name {name}", call);
-        Assert.Equal("run --rm --memory 25g --platform linux/amd64 --name X --network none --user 1000:1001 " +
+        Assert.Equal("run --rm --memory 25g --platform linux/amd64 --name X --stop-signal KILL --network none --user 1000:1001 " +
             $"-v {api.InputDir}:/app/input -v {api.OutputDir}:/app/output test/monolayer:0.1.0 " +
             $"--filename {job.FileName} --expected-diameter-um 100 --pixel-size-um 0.908",
             System.Text.RegularExpressions.Regex.Replace(call, $"{name}\\S+", "X"));
@@ -185,18 +186,22 @@ public class MonolayerJobTests(ApiFixture api) : IAsyncLifetime
         Assert.Null(failed.ResultPath);
     }
 
-    [Fact]
-    public async Task Cancelling_stops_the_container()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the analysis finishes while Docker is still stopping it
+    public async Task Cancelling_stops_the_container(bool finishesAnyway)
     {
-        var http = await StartAsync("for i in $(seq 200); do [ -e \"$(dirname \"$0\")/stopped\" ] && exit 137; sleep 0.1; done");
+        var end = finishesAnyway ? $"{Succeed()}\nexit 0" : "exit 137";
+        var http = await StartAsync($"for i in $(seq 200); do [ -e \"$(dirname \"$0\")/stopped\" ] && break; sleep 0.1; done\n{end}");
         var job = await SubmitAsync(http);
         await UntilAsync(() => Task.FromResult(Calls.Length == 1), () => "the container to start");
 
         var response = await http.PostAsync($"/jobs/{job.JobId}/cancel", null);
 
         Assert.True((await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("containerStopped").GetBoolean());
-        await Task.Delay(1000);
-        Assert.Equal(JobStatus.Stopped, (await api.FindJobAsync(job.Id))!.Status);
+        await Task.Delay(1000); // time for a retry that should not happen
+        var saved = (await api.FindJobAsync(job.Id))!;
+        Assert.Equal((JobStatus.Stopped, 0, null), (saved.Status, saved.RetryCount, saved.ResultPath));
         Assert.Equal(2, Calls.Length);
         Assert.StartsWith($"stop -t 10 monolayer-job-{job.Id}-", Calls[1]);
     }
