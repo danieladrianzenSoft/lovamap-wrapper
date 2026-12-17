@@ -310,6 +310,7 @@ namespace WrapperApi.Services
 				{
 					JobType.MeshProcessing => await RunMeshProcessingAsync(dbJob, hostInputDir, hostOutputDir),
 					JobType.ParticleSegmentation => await RunParticleSegmentationAsync(dbJob, hostInputDir, hostOutputDir),
+					JobType.MonolayerAnalysis => await RunMonolayerAnalysisAsync(dbJob, hostInputDir, hostOutputDir),
 					_ => await RunComputationAsync(
 						dbJob,
 						dxValue,
@@ -420,6 +421,42 @@ namespace WrapperApi.Services
 					await EnqueueMeshGenerationAfterSegmentationAsync(db, dbJob);
 
 					// Don't remove output — mesh_generation needs the segmentation files
+					FireAndForgetNfsSync(baseName, dbJob.FileName, dbJob.Id, removeOutput: false);
+
+					return new JobRunResult(true, false, null);
+				}
+
+				if (dbJob.JobType == JobType.MonolayerAnalysis)
+				{
+					dbJob.StdErr = computeResult.Stderr;
+					dbJob.StdOut = computeResult.Stdout;
+
+					var resultsPath = Path.Combine(_outputDir, baseName, "results.json");
+					try
+					{
+						using var results = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(resultsPath));
+						dbJob.ObjectCount = results.RootElement.GetProperty("particle_count").GetInt32();
+						dbJob.Warnings = results.RootElement.GetProperty("warnings").EnumerateArray()
+							.Select(w => w.GetString()!).ToList();
+					}
+					catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException
+						or KeyNotFoundException or InvalidOperationException or FormatException)
+					{
+						var msg = $"[OUTPUT] Monolayer analysis exited successfully but {resultsPath} is missing or not valid: {ex.Message}";
+						Console.WriteLine(msg);
+						dbJob.Status = JobStatus.Failed;
+						dbJob.ErrorMessage = msg;
+						await db.SaveChangesAsync();
+						return new JobRunResult(false, true, msg);
+					}
+
+					dbJob.Status = JobStatus.Completed;
+					dbJob.CompletedAt = DateTime.UtcNow;
+					dbJob.ResultPath = resultsPath;
+					dbJob.JobUploadSucceeded = true; // results are fetched by the caller, as for ParticleSegmentation
+					await db.SaveChangesAsync();
+
+					// Keep the local files: results and previews are served from there. No mesh job: the image is 2D.
 					FireAndForgetNfsSync(baseName, dbJob.FileName, dbJob.Id, removeOutput: false);
 
 					return new JobRunResult(true, false, null);
@@ -1128,6 +1165,95 @@ namespace WrapperApi.Services
 			}
 		}
 
+		/// <summary>
+		/// Measures particles in a 2D image. The container refuses flags that it does not know, sends no
+		/// heartbeats and makes its own previews. See docs/deploy.md in the monolayer-analysis repo.
+		/// </summary>
+		private async Task<(bool Succeeded, string Stdout, string Stderr, string? ErrorMessage)>
+			RunMonolayerAnalysisAsync(
+				Job dbJob,
+				string hostInputDir,
+				string hostOutputDir)
+		{
+			var containerName = $"monolayer-job-{dbJob.Id}-{Guid.NewGuid()}";
+			var platform = Environment.GetEnvironmentVariable("PLATFORM") ?? "linux/amd64";
+			var runAsUid = Environment.GetEnvironmentVariable("JOB_RUN_AS_UID");
+			var runAsGid = Environment.GetEnvironmentVariable("JOB_RUN_AS_GID");
+
+			var imageName = Environment.GetEnvironmentVariable("MONOLAYER_ANALYSIS_IMAGE");
+			if (string.IsNullOrWhiteSpace(imageName))
+				return (false, string.Empty, string.Empty, "MONOLAYER_ANALYSIS_IMAGE is not set.");
+
+			var entrypointArgs = new List<string> { "--filename", Quote(dbJob.FileName) };
+			if (!string.IsNullOrWhiteSpace(dbJob.SegmentationParams))
+			{
+				// Written by MonolayerParams. If it cannot be read, the job must fail: without the pixel size, the results would be wrong.
+				var parameters = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(dbJob.SegmentationParams)!;
+				if (parameters.TryGetValue("diameterUm", out var diameter))
+					entrypointArgs.AddRange(new[] { "--expected-diameter-um", Quote(diameter) });
+				if (parameters.TryGetValue("pixelSizeUm", out var pixelSize))
+					entrypointArgs.AddRange(new[] { "--pixel-size-um", Quote(pixelSize) });
+			}
+
+			var dockerArgs =
+				"run --rm --memory 25g " +
+				$"--platform {Quote(platform)} " +
+				$"--name {Quote(containerName)} " +
+				"--network none " +
+				$"{(string.IsNullOrWhiteSpace(runAsUid) ? "" : $"--user {Quote(runAsGid is null or "" ? runAsUid : $"{runAsUid}:{runAsGid}")} ")}" +
+				$"-v {Quote(hostInputDir)}:/app/input " +
+				$"-v {Quote(hostOutputDir)}:/app/output " +
+				$"{Quote(imageName)} " +
+				string.Join(" ", entrypointArgs);
+
+			Console.WriteLine($"Using monolayer analysis image: {imageName}, platform: {platform}");
+			Console.WriteLine($"docker {dockerArgs}");
+
+			var process = new Process
+			{
+				StartInfo = new ProcessStartInfo
+				{
+					FileName = "docker",
+					Arguments = dockerArgs,
+					RedirectStandardOutput = true,
+					RedirectStandardError = true,
+					UseShellExecute = false,
+					CreateNoWindow = true
+				}
+			};
+
+			try
+			{
+				process.Start();
+				_runningContainers[dbJob.Id] = containerName;
+
+				var stdoutTask = process.StandardOutput.ReadToEndAsync();
+				var stderrTask = process.StandardError.ReadToEndAsync();
+
+				await process.WaitForExitAsync();
+
+				var stdout = await stdoutTask;
+				var stderr = await stderrTask;
+
+				Console.WriteLine($"[DEBUG] Monolayer job {dbJob.Id} docker run exited with code {process.ExitCode}");
+				Console.WriteLine($"[DEBUG] STDOUT: {stdout}");
+				Console.WriteLine($"[DEBUG] STDERR: {stderr}");
+
+				return process.ExitCode == 0
+					? (true, stdout, stderr, null)
+					: (false, stdout, stderr, ClassifySegmentationError(process.ExitCode, stderr, "Monolayer analysis"));
+			}
+			catch (Exception ex)
+			{
+				Console.WriteLine($"[ERROR] Exception when running monolayer job {dbJob.Id}: {ex}");
+				return (false, string.Empty, string.Empty, ex.Message);
+			}
+			finally
+			{
+				_runningContainers.TryRemove(dbJob.Id, out _);
+			}
+		}
+
 		private async Task<(bool Succeeded, string Stdout, string Stderr, string? ErrorMessage)>
 			RunPreviewGenerationAsync(
 				Job dbJob,
@@ -1376,14 +1502,14 @@ namespace WrapperApi.Services
 		}
 
 		/// <summary>
-		/// Classifies particle segmentation errors into [INPUT] (permanent, user-fixable)
+		/// Classifies particle segmentation and monolayer analysis errors into [INPUT] (permanent, user-fixable)
 		/// vs [COMPUTE] (potentially transient, retryable) based on exit code and stderr.
-		/// See: Gong-3d-particle-segmentation README.md § Exit Codes
+		/// See: README.md § Exit Codes in Gong-3d-particle-segmentation and in monolayer-analysis
 		/// </summary>
-		private static string ClassifySegmentationError(int exitCode, string stderr)
+		private static string ClassifySegmentationError(int exitCode, string stderr, string what = "Particle segmentation")
 		{
 			if (string.IsNullOrWhiteSpace(stderr))
-				return $"[COMPUTE] Particle segmentation failed with exit code {exitCode}.";
+				return $"[COMPUTE] {what} failed with exit code {exitCode}.";
 
 			// Exit code 1: missing params, unsupported file type, or image load failure
 			// Exit code 2: CLI argument parsing error
@@ -1403,7 +1529,7 @@ namespace WrapperApi.Services
 			}
 
 			// Other non-zero exit codes (OOM, segfault, etc.) — potentially transient
-			return $"[COMPUTE] Particle segmentation failed with exit code {exitCode}.";
+			return $"[COMPUTE] {what} failed with exit code {exitCode}.";
 		}
 
 		private async Task<JobRunResult> TryUploadAsync(DataContext db, Job dbJob, string? uploadUrl, string? uploadToken, string filePath)

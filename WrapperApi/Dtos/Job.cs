@@ -30,7 +30,7 @@ public class JobDto
     public string? SegmentationParams { get; set; }
     public string? SourceJobId { get; set; }
 
-    // BioMATCHA jobs only, see Job
+    // BioMATCHA jobs only, except ObjectCount and Warnings, see Job
     public string? EndUserId { get; set; }
     public string? ComputeRequested { get; set; }
     public string? ComputeResolved { get; set; }

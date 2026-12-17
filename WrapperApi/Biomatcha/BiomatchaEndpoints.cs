@@ -79,7 +79,7 @@ public static class BiomatchaEndpoints
         }, statusCode: StatusCodes.Status202Accepted);
     }
 
-    private static bool MayUse(ClaimsPrincipal caller, Job job)
+    internal static bool MayUse(ClaimsPrincipal caller, Job job)
     {
         var id = caller.FindFirst(ClaimTypes.NameIdentifier)?.Value;
         return caller.IsInRole("Admin") || caller.IsInRole("Developer")

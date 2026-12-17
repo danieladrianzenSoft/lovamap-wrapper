@@ -34,10 +34,10 @@ public class Job
     public bool? ClusterExteriorPores { get; set; } // null: not requested, LOVAMAP uses its own default (on)
     public string? MeshWorkflow { get; set; } // "unite_meshes" (default/null) or "mesh_generation"
     public string? SegmentationMethod { get; set; } // segmentation jobs only, see SegmentationMethod
-    public string? SegmentationParams { get; set; }
+    public string? SegmentationParams { get; set; } // segmentation and monolayer jobs
     public string? SourceJobId { get; set; }
 
-    // BioMATCHA jobs only
+    // BioMATCHA jobs only, except ObjectCount and Warnings, which monolayer jobs have too
     public string? EndUserId { get; set; } // user of the client that submitted the job
     public string? ComputeRequested { get; set; } // "auto", "local" or "modal"
     public string? ComputeResolved { get; set; } // "local" or "modal", decided at submission
@@ -72,6 +72,7 @@ public enum JobType
     Lovamap = 1,
     MeshProcessing = 2,
     ParticleSegmentation = 3,
+    MonolayerAnalysis = 4, // particle diameters and void area fraction in a 2D image
 }
 
 public static class SegmentationMethod

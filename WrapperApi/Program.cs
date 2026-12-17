@@ -185,6 +185,7 @@ app.MapGet("/info", (BiomatchaOptions biomatcha, ILocalGpuProbe localGpu, Deploy
         lovamap = ExtractTag("LOVAMAP_IMAGE"),
         segmentationWorkflows = ExtractTag("SEGMENTATION_WORKFLOWS_IMAGE"),
         particleSegmentation = ExtractTag("PARTICLE_SEGMENTATION_IMAGE"),
+        monolayerAnalysis = ExtractTag("MONOLAYER_ANALYSIS_IMAGE"),
         biomatcha = BiomatchaEndpoints.Info(biomatcha, localGpu, biomatchaVersion)
     });
 });
@@ -1104,6 +1105,9 @@ app.MapGet("/jobs/{jobId}/mesh", async (string jobId, DataContext db, ILogger<Pr
     }
 }).AllowAnonymous();
 
+// Diameters of a segmentation or monolayer job, in the same form, so that they can be compared
+app.MapGet("/jobs/{jobId}/particle-diameters", ParticleDiameters.GetAsync).AllowClientOrUser();
+
 app.MapGet("/jobs/{jobId}/previews", async (string jobId, DataContext db, ILogger<Program> logger) =>
 {
     if (string.IsNullOrWhiteSpace(jobId))
@@ -1116,8 +1120,8 @@ app.MapGet("/jobs/{jobId}/previews", async (string jobId, DataContext db, ILogge
     if (job == null)
         return Results.NotFound($"Job with JobId '{jobId}' not found.");
 
-    if (job.JobType != JobType.ParticleSegmentation)
-        return Results.BadRequest("Previews are only available for particle segmentation jobs.");
+    if (job.JobType is not (JobType.ParticleSegmentation or JobType.MonolayerAnalysis))
+        return Results.BadRequest("Previews are only available for particle segmentation and monolayer analysis jobs.");
 
     var baseName = Path.GetFileNameWithoutExtension(job.FileName);
     var previewDir = Path.Combine(outputDir, baseName, "previews");
@@ -1163,8 +1167,8 @@ app.MapGet("/jobs/{jobId}/previews/{filename}", async (string jobId, string file
     if (job == null)
         return Results.NotFound($"Job with JobId '{jobId}' not found.");
 
-    if (job.JobType != JobType.ParticleSegmentation)
-        return Results.BadRequest("Previews are only available for particle segmentation jobs.");
+    if (job.JobType is not (JobType.ParticleSegmentation or JobType.MonolayerAnalysis))
+        return Results.BadRequest("Previews are only available for particle segmentation and monolayer analysis jobs.");
 
     var baseName = Path.GetFileNameWithoutExtension(job.FileName);
     var filePath = Path.Combine(outputDir, baseName, "previews", filename);

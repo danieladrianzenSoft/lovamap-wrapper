@@ -32,11 +32,11 @@ public static class GongParams
         return (values.Count > 0 ? JsonSerializer.Serialize(values) : null, null);
     }
 
-    private static string? Text(IFormCollection form, string name) =>
+    internal static string? Text(IFormCollection form, string name) =>
         form.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value) ? value.ToString().Trim() : null;
 
-    private static bool TryNumber(string text, out double value) =>
+    internal static bool TryNumber(string text, out double value) =>
         double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && double.IsFinite(value);
 
-    private static ApiError Invalid(string message) => new(400, "invalid_parameters", message);
+    internal static ApiError Invalid(string message) => new(400, "invalid_parameters", message);
 }

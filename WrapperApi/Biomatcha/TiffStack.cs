@@ -7,7 +7,7 @@ namespace WrapperApi.Biomatcha;
 
 /// <summary>
 /// Size of a single-channel 3D TIFF, read from its headers only. Used to refuse images that
-/// BioMATCHA would fail on, and to estimate GPU time.
+/// BioMATCHA would fail on, and to estimate GPU time. Also checks that a monolayer image is not a stack.
 /// </summary>
 public record TiffStack(long Planes, long Height, long Width)
 {
@@ -16,12 +16,30 @@ public record TiffStack(long Planes, long Height, long Width)
 
     public long Voxels => Planes * Height * Width;
 
-    public static TiffStack Read(string path)
+    public static TiffStack Read(string path) => Parse(path, parser => parser.Read());
+
+    /// <summary>
+    /// Why a file is not one 2D image with one channel, or null if it is. Reads the headers only, so it
+    /// cannot tell whether an RGB image is really grayscale: the monolayer container checks that.
+    /// </summary>
+    public static string? WhyNotSingleImage(string path)
+    {
+        try
+        {
+            return Parse(path, parser => parser.WhyNotSingleImage());
+        }
+        catch (InvalidBiomatchaInput ex)
+        {
+            return ex.Message;
+        }
+    }
+
+    private static T Parse<T>(string path, Func<Parser, T> read)
     {
         using var file = File.OpenRead(path);
         try
         {
-            return new Parser(file).Read();
+            return read(new Parser(file));
         }
         catch (Exception ex) when (ex is EndOfStreamException or IOException or ArgumentException or OverflowException)
         {
@@ -35,7 +53,7 @@ public record TiffStack(long Planes, long Height, long Width)
 
         private sealed record Page(long Width, long Height, long Samples, string Description);
 
-        public TiffStack Read()
+        private (Page First, long Pages) ReadPages()
         {
             var header = Bytes(0, 8);
             _little = header[0] == 'I' && header[1] == 'I';
@@ -59,7 +77,52 @@ public record TiffStack(long Planes, long Height, long Width)
             }
             if (first == null || first.Width <= 0 || first.Height <= 0)
                 throw new InvalidBiomatchaInput("The TIFF contains no image.");
+            return (first, pages);
+        }
 
+        public string? WhyNotSingleImage()
+        {
+            var (first, pages) = ReadPages();
+            long channels = 1, images = pages;
+            if (first.Description.StartsWith("{\"shape\":"))
+                images = Math.Max(pages, ImagesInShape(first));
+            else
+            {
+                (channels, var planes, var times) = Axes(first.Description, pages);
+                // OME also counts the samples of an RGB pixel as channels
+                if (first.Samples > 1 && channels % first.Samples == 0) channels /= first.Samples;
+                images = planes * times;
+            }
+            // 3 or 4 samples: RGB, maybe with transparency
+            if (channels > 1 || first.Samples is not (1 or 3 or 4))
+                return $"The image has {Math.Max(channels, first.Samples)} channels, but only one is supported. "
+                    + "Export the particle channel as its own TIF.";
+            return images > 1
+                ? $"The TIF contains {images} images (slices, time points or channels), but only a single 2D image is "
+                    + "supported. Use an image of one layer of particles, not a 3D stack."
+                : null;
+        }
+
+        /// <summary>Number of images according to tifffile's metadata, which does not say what the axes are.</summary>
+        private static long ImagesInShape(Page page)
+        {
+            try
+            {
+                using var json = JsonDocument.Parse(page.Description);
+                var values = json.RootElement.GetProperty("shape").EnumerateArray()
+                    .Aggregate(1L, (product, n) => checked(product * n.GetInt64()));
+                return values / checked(page.Width * page.Height * Math.Max(1, page.Samples));
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException
+                or FormatException or OverflowException)
+            {
+                return 1; // not tifffile metadata after all: the pages were counted
+            }
+        }
+
+        public TiffStack Read()
+        {
+            var (first, pages) = ReadPages();
             var (channels, planes, times) = Axes(first.Description, pages);
             if (channels > 1 || first.Samples > 1)
                 throw new InvalidBiomatchaInput(

@@ -8,7 +8,7 @@ namespace WrapperApi.Services;
 
 /// <summary>
 /// POST /jobs, for every kind of job. Reads the form, then hands over by job type and segmentation
-/// method. Each method checks its own settings: GongParams, BiomatchaParams.
+/// method. Each checks its own settings: GongParams, BiomatchaParams, MonolayerParams.
 /// </summary>
 public class JobSubmission(
     DataContext db, IBackgroundJobQueue jobQueue, BiomatchaSubmission biomatcha, BiomatchaFolders folders)
@@ -16,6 +16,7 @@ public class JobSubmission(
     private const long MaxFileBytes = 500L << 20; // BioMATCHA images may be larger, see StreamedUpload
     private static readonly string[] DataExtensions = [".json", ".csv", ".dat", ".txt"];
     private static readonly string[] ImageExtensions = [".tif", ".tiff", ".lif", ".mat"];
+    private static readonly string[] MonolayerExtensions = [".tif", ".tiff"];
 
     public async Task<IResult> SubmitAsync(HttpRequest request, ClaimsPrincipal caller)
     {
@@ -45,26 +46,31 @@ public class JobSubmission(
             : await SubmitLocalAsync(upload, form, jobId, jobType, caller);
     }
 
-    /// <summary>LOVAMAP, Gong and mesh jobs, which run in containers on this machine.</summary>
+    /// <summary>LOVAMAP, Gong, mesh and monolayer jobs, which run in containers on this machine.</summary>
     private async Task<IResult> SubmitLocalAsync(
         StreamedUpload upload, IFormCollection form, string jobId, JobType jobType, ClaimsPrincipal caller)
     {
         var isSegmentation = jobType == JobType.ParticleSegmentation;
+        var isMonolayer = jobType == JobType.MonolayerAnalysis;
+        var sourceJobId = JobRequestParser.ParseSourceJobId(form);
+        if (isMonolayer && sourceJobId != null)
+            return Invalid("sourceJobId is not for MonolayerAnalysis jobs. Send the image in the field 'file'.");
+
         string? segmentationParams = null;
-        if (isSegmentation)
+        if (isSegmentation || isMonolayer)
         {
-            (segmentationParams, var error) = GongParams.Parse(form);
+            (segmentationParams, var error) = isMonolayer ? MonolayerParams.Parse(form) : GongParams.Parse(form);
             if (error != null) return error.ToResult();
         }
 
         var (owner, forbidden) = await FindOwnerAsync(caller);
         if (forbidden != null) return forbidden;
 
-        var sourceJobId = JobRequestParser.ParseSourceJobId(form);
         var (fileName, inputError) = sourceJobId != null
             ? await CopySourceAsync(sourceJobId)
-            : CheckFile(upload, isSegmentation);
+            : CheckFile(upload, jobType);
         if (inputError != null) return inputError;
+        if (isMonolayer && TiffStack.WhyNotSingleImage(upload.FilePath!) is { } reason) return Invalid(reason);
 
         var dxValue = JobRequestParser.ParseDxValue(form);
         var job = new Job
@@ -76,7 +82,7 @@ public class JobSubmission(
             UserId = owner.UserId,
             ClientId = owner.ClientId,
             DxValue = dxValue,
-            GenerateMesh = !isSegmentation && JobRequestParser.ParseGenerateMesh(form),
+            GenerateMesh = !isSegmentation && !isMonolayer && JobRequestParser.ParseGenerateMesh(form),
             GenerateParticleMesh = jobType == JobType.Lovamap && JobRequestParser.ParseGenerateParticleMesh(form),
             ClusterExteriorPores = jobType == JobType.Lovamap ? JobRequestParser.ParseClusterExteriorPores(form) : null,
             MeshWorkflow = jobType == JobType.MeshProcessing ? JobRequestParser.ParseMeshWorkflow(form) : null,
@@ -104,11 +110,17 @@ public class JobSubmission(
     public static IResult Created(Job job) =>
         Results.Created($"/jobs/by-jobid/{Uri.EscapeDataString(job.JobId!)}", JobDto.From(job));
 
-    private static (string? FileName, IResult? Error) CheckFile(StreamedUpload upload, bool isSegmentation)
+    private static (string? FileName, IResult? Error) CheckFile(StreamedUpload upload, JobType jobType)
     {
+        var allowed = jobType switch
+        {
+            JobType.MonolayerAnalysis => MonolayerExtensions,
+            JobType.ParticleSegmentation => [.. DataExtensions, .. ImageExtensions],
+            _ => DataExtensions,
+        };
         if (upload.Extension == null)
             return (null, Error("missing_input", "Provide either 'file' or 'sourceJobId'."));
-        if (!DataExtensions.Contains(upload.Extension) && !(isSegmentation && ImageExtensions.Contains(upload.Extension)))
+        if (!allowed.Contains(upload.Extension))
             return (null, Error("unsupported_file_type", "Unsupported file type."));
         if (upload.Length > MaxFileBytes)
             return (null, StreamedUpload.TooLarge(MaxFileBytes).ToResult());
@@ -121,6 +133,8 @@ public class JobSubmission(
         var source = await db.Jobs.AsNoTracking().FirstOrDefaultAsync(j => j.JobId == sourceJobId);
         if (source == null)
             return (null, Results.NotFound($"Source job '{sourceJobId}' not found."));
+        if (source.JobType == JobType.MonolayerAnalysis)
+            return (null, Invalid($"Job '{sourceJobId}' is a MonolayerAnalysis job. Its result is measurements, which no job can use as input."));
         if (source.Status != JobStatus.Completed)
             return (null, Results.BadRequest($"Source job '{sourceJobId}' must be Completed (current: {source.Status})."));
         if (string.IsNullOrWhiteSpace(source.ResultPath))
